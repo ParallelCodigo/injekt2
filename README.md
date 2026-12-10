@@ -1,15 +1,18 @@
-# injekt
+# injekt2
 
-A simple, file-based key-value database library for Rust.
+Based on [Occsy/inject](https://github.com/Occsy/inject), originally released under MIT.
 
-Data is stored in `.dat` files using a compact binary format: each entry is encoded as a 4-byte little-endian key length, the key bytes, a 4-byte little-endian value length, and the value bytes. All write operations go through a `.tmp` file first and are then atomically renamed to `.dat`, ensuring the database is never left in a corrupt state.
+An embedded, file-based key-value store for Rust. Requires Rust 1.89 or later.
+
+Data is stored in `.dat` files using a compact binary format: each entry is encoded as a 4-byte little-endian key length, the key bytes, a 4-byte little-endian value length, and the value bytes. Single-key writes append a checksummed record and sync it to storage. Injekt checkpoints edit history automatically, and `write_all()` can force a checkpoint.
 
 ---
 
 ## Features
 
-- Binary `.dat` file storage — compact and crash-safe
-- Atomic writes via `.tmp` → `.dat` rename
+- Checksummed snapshots and append records, with recovery of incomplete trailing records
+- Coordinated access from multiple cooperating processes on a local filesystem
+- Synced single-key commits and atomic snapshot transactions
 - Built-in logger that tracks every read, write, update, and delete operation
 - Simple API through a single `Instance` struct
 
@@ -21,7 +24,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt = { version = "1.3.1" }
+injekt2 = "0.8.0"
 ```
 
 ---
@@ -29,7 +32,7 @@ injekt = { version = "1.3.1" }
 ## Quick Start
 
 ```rust
-use injekt::shrub::Instance;
+use injekt2::shard::Instance;
 
 fn main() {
     let mut db = Instance::default(); // uses ./default.dat
@@ -58,14 +61,16 @@ The main entry point for all database operations.
 
 | Method | Description |
 |--------|-------------|
-| `init()`| Returns new instance of Instance|
+| `Instance::init(path)` | Opens or creates the database at `path` |
 | `Instance::default()` | Creates an instance backed by `./default.dat` |
 | `set_key_value(key, value)` | Sets the active key and value (leading/trailing whitespace is stripped) |
 | `set_key(key)` | Sets only the active key (leading/trailing whitespace is stripped) |
 | `set_value(value)` | Sets only the active value (leading/trailing whitespace is stripped) |
 | `kv_to_contents()` | Appends the active key-value pair to the in-memory content (does not write to disk) |
 | `write_pair()` | Writes the active key-value pair to disk (skips if key exists) |
-| `write_all()` | Writes all contents to file |
+| `write_all()` | Compacts current data or commits staged contents; rejects stale staged edits |
+| `transaction(edit)` | Commits several edits as one snapshot, or discards them if the callback returns an error |
+| `export_legacy(path)` | Exports a snapshot to a new file readable by older Injekt versions |
 | `update_pair()` | Updates an existing key, or inserts it if it does not exist |
 | `delete_pair()` | Deletes the entry matching the active key |
 | `read_data()` | Reads the file from disk into memory |
@@ -77,7 +82,7 @@ The main entry point for all database operations.
 | `set_file_path(path)` | Sets the file path on the underlying `KnownFile` (does not move the file on disk) |
 | `get_file_content()` | Returns a `&[(String, String)]` slice of the in-memory content |
 | `set_file_content(vec)` | Replaces the in-memory content vector directly |
-| `file_blank()` | Deletes the database file from disk (in-memory content is not cleared) |
+| `file_blank()` | Deletes the database file and clears the in-memory cache |
 | `set_log(bool)` | Enables or disables operation logging |
 | `get_log()` | Returns whether logging is enabled |
 | `get_logger()` | Returns a `&Logger` reference to the internal logger |
@@ -109,7 +114,7 @@ Low-level file handle. You normally interact with this through `Instance`, but i
 
 | Method | Description |
 |--------|-------------|
-| `init()` | Returns new instance of KnownFile
+| `KnownFile::new(path)` | Makes an empty in-memory handle without opening a file |
 | `get_path()` | Returns a `&str` reference to the file path |
 | `set_path(path)` | Updates the stored path (does not move the file on disk) |
 | `get_contents()` | Returns a `&[(String, String)]` slice of the in-memory content |
@@ -120,21 +125,42 @@ Low-level file handle. You normally interact with this through `Instance`, but i
 | `truncate_contents()` | Clears the in-memory content |
 ---
 
+## Borrowing data with `Blob`
+
+A `local::Blob<'a>` holds an ordered `Vec<&'a [(String, String)]>`. The source
+slices must outlive the blob; their pairs and strings are not cloned.
+For lookup, replacement, and removal by title, the title is the first key
+in each slice. Empty slices are skipped, and the first matching slice wins.
+
+```rust
+use injekt2::local::Blob;
+
+let pairs = [("theme".to_owned(), "dark".to_owned())];
+let mut blob = Blob::new("settings", "profile");
+blob.append_content(&pairs);
+assert_eq!(blob.search_content("theme"), Some(pairs.as_slice()));
+```
+
+Use `Blob::from_collection` to borrow each `LocalFile` in a collection, or
+`iter_pairs` to traverse every pair without flattening into a new vector.
+
 ## Error Handling
 
-All fallible methods return `Result<(), TErrors>`. The full list of error variants:
+Fallible methods return `Result` with `TErrors` on failure. Common errors include:
 
 | Variant | Meaning |
 |---------|---------|
 | `ContentsEmpty` | The file exists but has no data |
 | `ReadBytesError` | Failed to read from the file |
 | `WriteBytesError` | Failed to write to the file |
-| `FileCloneError` | Failed to clone a file handle |
 | `IndexError` | A key lookup returned no result |
 | `FileIOError` | General I/O error |
 | `FileCreateError` | The file could not be created |
 | `FlushError` | Failed to flush the write buffer |
-| `DirError` | Failed to read the working directory |
+| `FilePathError` | The path has no file name |
+| `PairNotFound` | A requested pair or slice was not found |
+| `SnapshotConflict` | Staged edits would overwrite a newer committed version; reopen or restage against the latest data |
+| `CorruptData` | A complete frame or snapshot failed validation |
 | `TempCreate` | Failed to create the `.tmp` file |
 | `TempReplace` | Failed to rename `.tmp` to `.dat` |
 | `RenameError` | A file rename operation failed |
@@ -146,7 +172,7 @@ All fallible methods return `Result<(), TErrors>`. The full list of error varian
 ### Writing multiple pairs
 
 ```rust
-use injekt::shrub::Instance;
+use injekt2::shard::Instance;
 
 let mut db = Instance::default();
 
@@ -165,7 +191,7 @@ for (key, value) in pairs {
 ### Reading the database back from disk
 
 ```rust
-use injekt::shrub::Instance;
+use injekt2::shard::Instance;
 
 let mut db = Instance::default();
 db.read_data().unwrap();
@@ -178,7 +204,7 @@ for (key, value) in db.get_file().get_contents() {
 ### Using the logger
 
 ```rust
-use injekt::shrub::Instance;
+use injekt2::shard::Instance;
 
 let mut db = Instance::default();
 
@@ -196,7 +222,7 @@ println!("Updated: {:?}", logger.get_updated());
 ### Disabling the logger
 
 ```rust
-use injekt::shrub::Instance;
+use injekt2::shard::Instance;
 
 let mut db = Instance::default();
 db.set_log(false);
@@ -209,7 +235,7 @@ db.write_pair().unwrap();
 ### Error handling
 
 ```rust
-use injekt::shrub::{Instance, TErrors};
+use injekt2::shard::{Instance, TErrors};
 
 let mut db = Instance::default();
 db.set_key_value("city".to_string(), "Madrid".to_string());
@@ -234,9 +260,37 @@ Each `.dat` file stores records in a binary length-prefixed format. For every ke
 | Value length | 4 bytes | Number of bytes in the value, encoded as a u32 (little-endian) |
 | Value | M bytes | Value string encoded as UTF-8 |
 
-Records are written back-to-back with no separator. This format is intentionally simple and allows the parser to read any record in a single sequential pass.
+The table describes the legacy records and the payload inside a native snapshot.
+New snapshots start with a version marker, a generation identifier, and
+checksums. Each following edit has its own length check and CRC-32.
+An incomplete final frame is ignored and removed before the next append.
+A complete frame or snapshot with a failed integrity check returns
+`CorruptData`; Injekt does not silently discard it.
 
-All writes go through an intermediate `.tmp` file that is atomically renamed to `.dat` upon completion, so the database file is never partially written even if the process crashes mid-write.
+Existing `.dat` files, including the previous append format, remain readable.
+The first write to an older file upgrades it. Older Injekt versions cannot
+read new native files; use `export_legacy(path)` to make a separate legacy file
+if needed. Keep a backup before upgrading data you cannot regenerate.
+
+## Reliability and limits
+
+- Single-key operations execute under a database lock and sync before returning
+  success. An exclusive lock also covers snapshot transactions and checkpoints.
+  Do not delete the `.injekt-lock` sidecar while any process uses the database.
+  All processes must use the same local file and protocol. Network filesystems,
+  hard-link aliases, and concurrent access by older Injekt versions are unsupported.
+- `read_data()` refreshes a cached instance after another process commits.
+  Staged edits never silently replace a newer snapshot. For a grouped change,
+  `transaction` publishes a synced snapshot only if its callback succeeds.
+- Checkpoints write and sync a temporary sibling before publishing it. Injekt
+  attempts an automatic checkpoint when journal bytes reach the larger of
+  the snapshot size or 1 MiB. `write_all()` forces a checkpoint and reports
+  its outcome. The sync cost is the durability tradeoff for single-key writes.
+- A cold open still reads the entire file; key searches in memory are linear.
+  This is an embedded key-value store, not SQLite: no SQL, indexed disk
+  lookups, or transactions across multiple databases. Guarantees depend on
+  the OS, filesystem, and drive honoring flushes. This is not a substitute
+  for backups or power-loss testing on your deployment hardware.
 
 ---
 

@@ -4,13 +4,15 @@
 //!
 //! Data is stored in `.dat` files in a compact binary format: each entry is written as
 //! a 4-byte little-endian key length, the key bytes, a 4-byte little-endian value length,
-//! and the value bytes. All write operations go through a `.tmp` file first and are then
-//! atomically renamed to `.dat`, ensuring the database is never left in a corrupt state.
+//! and the value bytes. Single-key changes append a record instead of rewriting the file.
+//! Writers coordinate using a local lock file and sync each commit to storage.
+//! Use [`shard::Instance::write_all`] to force a checkpoint, or
+//! [`shard::Instance::export_legacy`] for an older Injekt reader.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use injekt::shrub::Instance;
+//! use injekt2::shard::Instance;
 //!
 //! let mut db = Instance::default();
 //!
@@ -23,19 +25,23 @@
 //! db.set_key("name".to_string());
 //! db.delete_pair().unwrap();
 //! ```
-pub mod shrub {
-    use crate::file_manip::KnownFile;
-    use std::path::Path;
+mod reliability;
+mod storage;
+
+pub mod shard {
+    use crate::{
+        file_manip::KnownFile,
+        storage::{self, Change},
+    };
 
     /// All possible errors that can occur during database operations.
     ///
-    /// Every public method that interacts with the filesystem returns
-    /// `Result<(), TErrors>` so callers can handle failures explicitly.
+    /// Fallible operations return a `Result` with this error type.
     ///
     /// # Example
     ///
     /// ```no_run
-    /// use injekt::shrub::{Instance, TErrors};
+    /// use injekt2::shard::{Instance, TErrors};
     ///
     /// let mut db = Instance::default();
     /// db.set_key_value("city".to_string(), "Madrid".to_string());
@@ -61,6 +67,8 @@ pub mod shrub {
         FileIOError,
         /// The file could not be created.
         FileCreateError,
+        /// The path does not contain a file name.
+        FilePathError,
         /// Failed to flush the file buffer.
         FlushError,
         /// Failed to create the temporary `.tmp` file.
@@ -69,6 +77,12 @@ pub mod shrub {
         TempReplace,
         /// Failed to rename a file.
         RenameError,
+        /// The requested pair or slice was not found.
+        PairNotFound,
+        /// A local snapshot changed while this instance had staged edits.
+        SnapshotConflict,
+        /// A complete record or snapshot failed validation.
+        CorruptData,
     }
 
     impl std::fmt::Display for TErrors {
@@ -77,18 +91,23 @@ pub mod shrub {
                 Self::ContentsEmpty => write!(f, "database file exists but contains no data"),
                 Self::ReadBytesError => write!(f, "failed to read from the database file"),
                 Self::WriteBytesError => write!(f, "failed to write to the database file"),
-
                 Self::IndexError => write!(f, "key not found in the database"),
                 Self::FileIOError => write!(f, "a file I/O error occurred"),
                 Self::FileCreateError => write!(f, "failed to create the database file"),
+                Self::FilePathError => write!(f, "failed to read path of file"),
                 Self::FlushError => write!(f, "failed to flush the write buffer"),
-
                 Self::TempCreate => write!(f, "failed to create the temporary file"),
                 Self::TempReplace => write!(
                     f,
                     "failed to rename the temporary file to the database file"
                 ),
                 Self::RenameError => write!(f, "failed to rename the file"),
+                Self::PairNotFound => write!(f, "failed to find pair"),
+                Self::SnapshotConflict => write!(
+                    f,
+                    "database changed; reopen it before retrying staged edits"
+                ),
+                Self::CorruptData => write!(f, "database record or snapshot is corrupt"),
             }
         }
     }
@@ -103,7 +122,7 @@ pub mod shrub {
     /// # Example
     ///
     /// ```
-    /// use injekt::shrub::{Logger, LoggerActions};
+    /// use injekt2::shard::{Logger, LoggerActions};
     ///
     /// let mut logger = Logger::default();
     /// logger.run_logger(
@@ -125,14 +144,14 @@ pub mod shrub {
 
     /// Tracks every key-value operation performed during a session.
     ///
-    /// Each category of operation (read, added, deleted, updated) is stored in
+    /// Each label of operation (read, added, deleted, updated) is stored in
     /// its own `Vec<(String, String)>`. The logger is embedded inside [`Instance`]
     /// and is updated automatically when `log` is set to `true`.
     ///
     /// # Example
     ///
     /// ```
-    /// use injekt::shrub::Logger;
+    /// use injekt2::shard::Logger;
     ///
     /// let mut logger = Logger::default();
     /// logger.add_add(("key".to_string(), "value".to_string()));
@@ -151,7 +170,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let logger = Logger::default();
         /// assert!(logger.get_read().is_empty());
@@ -175,7 +194,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_read(("name".to_string(), "Alice".to_string()));
@@ -190,7 +209,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_add(("age".to_string(), "30".to_string()));
@@ -205,7 +224,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_deleted(("city".to_string(), "Madrid".to_string()));
@@ -220,7 +239,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_updated(("score".to_string(), "99".to_string()));
@@ -235,7 +254,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_read(("name".to_string(), "Alice".to_string()));
@@ -250,7 +269,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_add(("name".to_string(), "Alice".to_string()));
@@ -265,7 +284,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_deleted(("name".to_string(), "Alice".to_string()));
@@ -280,7 +299,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::Logger;
+        /// use injekt2::shard::Logger;
         ///
         /// let mut logger = Logger::default();
         /// logger.add_updated(("name".to_string(), "Bob".to_string()));
@@ -297,7 +316,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```
-        /// use injekt::shrub::{Logger, LoggerActions};
+        /// use injekt2::shard::{Logger, LoggerActions};
         ///
         /// let mut logger = Logger::default();
         /// logger.run_logger(LoggerActions::Deleted, ("name".to_string(), "Alice".to_string()));
@@ -322,7 +341,7 @@ pub mod shrub {
     /// # Example
     ///
     /// ```no_run
-    /// use injekt::shrub::Instance;
+    /// use injekt2::shard::Instance;
     ///
     /// let mut db = Instance::default();
     /// db.set_key_value("language".to_string(), "Rust".to_string());
@@ -335,6 +354,7 @@ pub mod shrub {
         log: bool,
         logger: Logger,
         content_stale: bool,
+        snapshot_pending: bool,
     }
 
     impl Default for Instance {
@@ -350,7 +370,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let db = Instance::default();
         /// ```
@@ -363,6 +383,7 @@ pub mod shrub {
                 log: true,
                 logger: Logger::default(),
                 content_stale: true,
+                snapshot_pending: false,
             }
         }
     }
@@ -380,7 +401,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::init("./mydb.dat").unwrap();
         /// db.set_key_value("name".to_string(), "Alice".to_string());
@@ -394,18 +415,19 @@ pub mod shrub {
                 log: true,
                 logger: Logger::default(),
                 content_stale: true,
+                snapshot_pending: false,
             })
         }
 
         /// Appends the current `key` and `value` of the instance into the in-memory
         /// content of the underlying [`KnownFile`].
         ///
-        /// This does **not** write to disk. Call [`Instance::write_pair`] to persist.
+        /// This does **not** write to disk. Call [`Instance::write_all`] to persist.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("country".to_string(), "Spain".to_string());
@@ -416,6 +438,7 @@ pub mod shrub {
             self.file
                 .content
                 .push((self.key.clone(), self.value.clone()));
+            self.snapshot_pending = true;
         }
 
         /// Sets both the active `key` and `value` in a single call.
@@ -425,7 +448,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("animal".to_string(), "cat".to_string());
@@ -454,7 +477,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key("color".to_string());
@@ -476,7 +499,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_value("blue".to_string());
@@ -499,25 +522,27 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_file_path("./other.dat".to_string());
         /// assert_eq!(db.get_file_path(), "./other.dat");
         /// ```
         pub fn set_file_path(&mut self, path: String) {
-            self.file.path = path;
+            self.file.retarget(path);
+            self.snapshot_pending = true;
+            self.content_stale = true;
         }
 
         /// Replaces the in-memory content of the underlying [`KnownFile`] directly.
         ///
-        /// This does **not** write to disk. Use [`Instance::write_pair`] or
-        /// [`Instance::update_pair`] to persist changes.
+        /// This does **not** write to disk. Use [`Instance::write_all`] to
+        /// persist the current in-memory contents.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_file_content(vec![("key".to_string(), "value".to_string())]);
@@ -525,6 +550,7 @@ pub mod shrub {
         /// ```
         pub fn set_file_content(&mut self, content: Vec<(String, String)>) {
             self.file.content = content;
+            self.snapshot_pending = true;
         }
 
         /// Returns a reference to the file path stored in the underlying [`KnownFile`].
@@ -532,13 +558,27 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let db = Instance::default();
         /// assert_eq!(db.get_file_path(), "./default.dat");
         /// ```
         pub fn get_file_path(&self) -> &str {
             &self.file.path
+        }
+
+        /// Returns the database path as a [`std::path::Path`].
+        pub fn get_file_path_as_path(&self) -> &std::path::Path {
+            std::path::Path::new(self.get_file_path())
+        }
+
+        /// Returns the last component of the path, or `FilePathError` if absent.
+        pub fn get_file_name(&self) -> Result<String, TErrors> {
+            let Some(file_name) = self.get_file_path_as_path().file_name() else {
+                return Err(TErrors::FilePathError);
+            };
+
+            Ok(file_name.display().to_string())
         }
 
         /// Returns a slice of the in-memory content from the underlying [`KnownFile`].
@@ -549,7 +589,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_file_content(vec![("lang".to_string(), "Rust".to_string())]);
@@ -559,12 +599,52 @@ pub mod shrub {
             &self.file.content
         }
 
+        /// Adds one pair to the in-memory contents without writing to disk.
+        pub fn append_file_content(&mut self, pair: (String, String)) {
+            let (key, value) = pair;
+            self.file.append_contents(key, value);
+            self.snapshot_pending = true;
+        }
+
+        /// Copies pairs into the in-memory contents without writing to disk.
+        pub fn extend_file_content(&mut self, content: &[(String, String)]) {
+            self.file.extend_contents(content);
+            self.snapshot_pending = true;
+        }
+
+        fn search_pair_by_key(&self, key: &String) -> bool {
+            for (inner_key, _) in self.get_file_content() {
+                if inner_key == key {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// Removes all matching pairs from memory, or returns `PairNotFound`.
+        pub fn remove_file_content(&mut self, key: String) -> Result<(), TErrors> {
+            if !self.search_pair_by_key(&key) {
+                return Err(TErrors::PairNotFound);
+            }
+            self.file.remove_contents(&key);
+            self.snapshot_pending = true;
+
+            Ok(())
+        }
+
+        /// Replaces the first matching pair in memory, or returns `IndexError`.
+        pub fn update_file_content(&mut self, pair: (String, String)) -> Result<(), TErrors> {
+            let (key, value) = pair.clone();
+
+            self.file.update_by_key(key, value)?;
+            self.snapshot_pending = true;
+
+            Ok(())
+        }
+
         /// Deletes the database file at the current path from disk.
         ///
-        /// This is a convenience wrapper around [`KnownFile::blank`] that operates
-        /// directly on the file managed by this instance. The in-memory content is
-        /// **not** cleared; call [`Instance::set_file_content`] or
-        /// [`Instance::get_file`] / [`Instance::set_file`] to reset it separately.
+        /// Clears the cached and staged contents after the deletion succeeds.
         ///
         /// # Errors
         ///
@@ -574,7 +654,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("temp".to_string(), "data".to_string());
@@ -584,11 +664,13 @@ pub mod shrub {
         /// db.file_blank().unwrap();
         /// ```
         pub fn file_blank(&mut self) -> Result<(), TErrors> {
-            let result = self.file.blank();
-            if result.is_ok() {
-                self.content_stale = true;
-            }
-            result
+            let _lock = self.file.lock(true)?;
+            self.file.blank()?;
+            self.file.content.clear();
+            self.file.stamp = None;
+            self.content_stale = true;
+            self.snapshot_pending = false;
+            Ok(())
         }
 
         /// Replaces the underlying [`KnownFile`] with a new one.
@@ -596,15 +678,18 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::shard::Instance;
+        /// use injekt2::file_manip::KnownFile;
         ///
         /// let mut db = Instance::default();
-        /// let new_file = KnownFile { path: "./other.dat".to_string(), content: Vec::new() };
+        /// let new_file = KnownFile::new("./other.dat");
         /// db.set_file(new_file);
         /// ```
-        pub fn set_file(&mut self, file: KnownFile) {
+        pub fn set_file(&mut self, mut file: KnownFile) {
+            file.stamp = file.current_stamp().ok().flatten();
             self.file = file;
+            self.snapshot_pending = true;
+            self.content_stale = true;
         }
 
         /// Enables or disables automatic logging of database operations.
@@ -615,7 +700,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_log(false);
@@ -630,7 +715,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let db = Instance::default();
         /// assert_eq!(db.get_log(), true); // logging is on by default
@@ -639,12 +724,12 @@ pub mod shrub {
             self.log
         }
 
-        /// Replaces the intaernal [`Logger`] with the provided one.
+        /// Replaces the internal [`Logger`] with the provided one.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::{Instance, Logger};
+        /// use injekt2::shard::{Instance, Logger};
         ///
         /// let mut db = Instance::default();
         /// let fresh_logger = Logger::default();
@@ -659,7 +744,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("x".to_string(), "1".to_string());
@@ -677,7 +762,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key("planet".to_string());
@@ -692,7 +777,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_value("Earth".to_string());
@@ -707,7 +792,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let db = Instance::default();
         /// let file = db.get_file();
@@ -719,9 +804,8 @@ pub mod shrub {
 
         /// Writes the active key-value pair to the database file.
         ///
-        /// Before writing, the file is read from disk so that existing pairs are
-        /// not overwritten. If the key already exists, the write is skipped to
-        /// avoid duplicates. Use [`Instance::update_pair`] to change an existing value.
+        /// Loads the file if needed, then appends one record. An existing key
+        /// is left untouched; use [`Instance::update_pair`] to change its value.
         ///
         /// If logging is enabled the pair is recorded in the `added` log bucket.
         ///
@@ -732,7 +816,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("fruit".to_string(), "apple".to_string());
@@ -746,31 +830,27 @@ pub mod shrub {
         /// assert_eq!(contents[0].1, "apple");
         /// ```
         pub fn write_pair(&mut self) -> Result<(), TErrors> {
-            self.read_data()?;
-
-            if !self.search_vec() {
-                // 1. Log it BEFORE or INDEPENDENT of the vector update
-                if self.log {
-                    self.logger.add_add((self.key.clone(), self.value.clone()));
-                }
-
-                // 2. Add to memory
-                self.file
-                    .append_contents(self.key.clone(), self.value.clone());
-
-                // 3. Write to disk
-                self.file.create_file()?;
+            let _lock = self.file.lock(true)?;
+            self.refresh_locked()?;
+            if self.search_vec() {
+                return Ok(());
             }
-
+            let result = self.file.persist_change(
+                Change::Insert(&self.key, &self.value),
+                self.snapshot_pending,
+            );
+            self.finish_change(result)?;
+            if self.log {
+                self.logger.add_add((self.key.clone(), self.value.clone()));
+            }
             Ok(())
         }
 
         /// Reads the database file from disk and updates the in-memory content.
         ///
-        /// If the in-memory content is already current (i.e. the instance has not
-        /// been invalidated since the last read or write), this is a no-op.
-        /// If the file does not exist it is created as an empty file. If the file
-        /// exists but is empty, a message is printed and `Ok(())` is returned.
+        /// Refreshes the cached view when another cooperating instance commits.
+        /// If staged memory edits would hide a newer disk version, returns
+        /// [`TErrors::SnapshotConflict`] without discarding those edits.
         ///
         /// # Errors
         ///
@@ -779,34 +859,53 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.read_data().unwrap();
         /// // db.get_file().get_contents() now reflects what is on disk
         /// ```
         pub fn read_data(&mut self) -> Result<(), TErrors> {
-            if !self.content_stale {
+            let _lock = self.file.lock(false)?;
+            self.refresh_locked()
+        }
+
+        // The caller holds the shared or exclusive database lock.
+        fn refresh_locked(&mut self) -> Result<(), TErrors> {
+            let stamp = self.file.current_stamp()?;
+            if self.snapshot_pending {
+                if stamp != self.file.stamp
+                    || (self.content_stale
+                        && stamp.is_some_and(|s| {
+                            s.len != 0
+                                && !(s.len == storage::SNAPSHOT_HEADER as u64
+                                    && s.header[..4] == storage::SNAPSHOT.to_le_bytes())
+                        }))
+                {
+                    return Err(TErrors::SnapshotConflict);
+                }
                 return Ok(());
             }
-
-            if !Path::new(&self.file.path).exists() {
-                self.file.create_file()?;
+            if self.content_stale || stamp != self.file.stamp {
+                self.file.reload(stamp)?;
                 self.content_stale = false;
-                return Ok(());
             }
+            Ok(())
+        }
 
-            let Err(err) = self.file.read_file() else {
-                self.content_stale = false;
-                return Ok(());
-            };
-
-            if matches!(err, TErrors::ContentsEmpty) {
-                self.content_stale = false;
-                Ok(())
-            } else {
-                Err(TErrors::ReadBytesError)
+        fn finish_change(&mut self, result: Result<(), TErrors>) -> Result<(), TErrors> {
+            if result.is_err() {
+                self.content_stale = true;
+                return result;
             }
+            self.snapshot_pending = false;
+            self.content_stale = false;
+            // A successful append is already synced. A failed automatic
+            // checkpoint must not report the committed change as a failure.
+            if self.file.should_compact() && self.file.create_file().is_err() {
+                self.content_stale = true;
+            }
+            Ok(())
         }
 
         /// Returns `true` if the active key already exists in the in-memory content.
@@ -819,9 +918,9 @@ pub mod shrub {
 
         /// Deletes the key-value pair identified by the active key from the database.
         ///
-        /// The file is first read from disk to ensure the in-memory state is
-        /// current. If logging is enabled the deleted pair (or a descriptive
-        /// message if the key was not found) is recorded in the `deleted` log bucket.
+        /// Loads the file if needed, then appends a deletion marker when the key
+        /// exists. If logging is enabled, records the deleted pair or a message
+        /// that the key was not found.
         ///
         /// # Errors
         ///
@@ -830,7 +929,7 @@ pub mod shrub {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         ///
@@ -844,42 +943,40 @@ pub mod shrub {
         /// assert!(db.get_file().get_contents().is_empty());
         /// ```
         pub fn delete_pair(&mut self) -> Result<(), TErrors> {
-            self.read_data()?;
-
-            if self.log {
-                let value_to_log = if self.file.content.is_empty() {
-                    "DB is empty".to_string()
-                } else {
-                    match self.file.content.iter().find(|(x, _)| x == &self.key) {
-                        Some((_, v)) => v.clone(),
-                        None => format!("DB read. Does not contain: {}", self.key),
-                    }
-                };
-                self.logger.add_deleted((self.key.clone(), value_to_log));
+            let _lock = self.file.lock(true)?;
+            self.refresh_locked()?;
+            let previous = self.file.content.iter().find(|(key, _)| key == &self.key);
+            let logged_value = self.log.then(|| match previous {
+                Some((_, value)) => value.clone(),
+                None if self.file.content.is_empty() => "DB is empty".into(),
+                None => format!("DB read. Does not contain: {}", self.key),
+            });
+            if previous.is_some() || self.snapshot_pending {
+                let result = self
+                    .file
+                    .persist_change(Change::Delete(&self.key), self.snapshot_pending);
+                self.finish_change(result)?;
             }
-
-            self.file.remove_contents(&self.key);
-            self.file.create_file()?;
-
+            if let Some(value) = logged_value {
+                self.logger.add_deleted((self.key.clone(), value));
+            }
             Ok(())
         }
 
         /// Updates the value for the active key, or inserts the pair if the key
         /// does not yet exist.
         ///
-        /// The file is read from disk before any modification to keep the in-memory
-        /// state current. If logging is enabled the new pair is recorded in the
-        /// `updated` log bucket regardless of whether it was an insert or an update.
+        /// Loads the file if needed, then appends a single update record. If
+        /// logging is enabled, the pair is recorded in the `updated` bucket.
         ///
         /// # Errors
         ///
-        /// Returns [`TErrors`] if reading or writing the file fails, or if the key
-        /// index cannot be found during the update.
+        /// Returns [`TErrors`] if reading or writing the file fails.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         ///
@@ -896,28 +993,67 @@ pub mod shrub {
         /// assert_eq!(contents[0].1, "99");
         /// ```
         pub fn update_pair(&mut self) -> Result<(), TErrors> {
-            self.read_data()?;
-
-            if self.search_vec() {
-                self.file
-                    .update_by_key(self.key.clone(), self.value.clone())?;
-            } else {
-                self.file
-                    .append_contents(self.key.clone(), self.value.clone());
-            }
-
+            let _lock = self.file.lock(true)?;
+            self.refresh_locked()?;
+            let result = self.file.persist_change(
+                Change::Upsert(&self.key, &self.value),
+                self.snapshot_pending,
+            );
+            self.finish_change(result)?;
             if self.log {
                 self.logger
                     .add_updated((self.key.clone(), self.value.clone()));
             }
-
-            self.file.create_file()?;
             Ok(())
         }
 
+        /// Compacts the latest committed data, or writes explicitly staged contents.
+        ///
+        /// Returns [`TErrors::SnapshotConflict`] instead of overwriting newer changes
+        /// made by another instance while local edits were staged.
         pub fn write_all(&mut self) -> Result<(), TErrors> {
+            let _lock = self.file.lock(true)?;
+            if self.snapshot_pending {
+                if self.file.current_stamp()? != self.file.stamp {
+                    return Err(TErrors::SnapshotConflict);
+                }
+            } else {
+                self.refresh_locked()?;
+            }
             self.file.create_file()?;
+            self.snapshot_pending = false;
+            self.content_stale = false;
             Ok(())
+        }
+
+        /// Applies several in-memory changes and publishes them as one durable snapshot.
+        ///
+        /// The callback runs under the exclusive file lock. If it returns an error
+        /// or panics, no snapshot is published. Do not call another Injekt operation
+        /// on the same file from inside the callback.
+        pub fn transaction<T>(
+            &mut self,
+            edit: impl FnOnce(&mut Vec<(String, String)>) -> Result<T, TErrors>,
+        ) -> Result<T, TErrors> {
+            let _lock = self.file.lock(true)?;
+            self.refresh_locked()?;
+            let mut next = KnownFile::new(self.file.get_path());
+            next.content = self.file.content.clone();
+            let value = edit(&mut next.content)?;
+            next.create_file()?;
+            self.file = next;
+            self.snapshot_pending = false;
+            self.content_stale = false;
+            Ok(value)
+        }
+
+        /// Exports a snapshot to a new file readable by older Injekt versions.
+        ///
+        /// Refuses to replace an existing destination. The export does not
+        /// include integrity checks or edit history.
+        pub fn export_legacy(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), TErrors> {
+            self.read_data()?;
+            self.file.export_legacy(path.as_ref())
         }
     }
 }
@@ -925,21 +1061,25 @@ pub mod shrub {
 pub mod file_manip {
     use std::fs::File;
     use std::io::BufWriter;
-    use std::io::{Read, Write};
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::Path;
 
-    use crate::shrub::TErrors;
+    use crate::{
+        reliability::{self, Stamp},
+        shard::TErrors,
+        storage::{self, Change},
+    };
 
     /// Low-level file handle that stores a path, and the parsed in-memory content
     /// of a `.dat` database file.
     ///
     /// All persistence operations (create, read, update, delete) are methods on
-    /// this struct. Higher-level logic lives in [`crate::shrub::Instance`].
+    /// this struct. Higher-level logic lives in [`crate::shard::Instance`].
     ///
     /// # Example
     ///
     /// ```no_run
-    /// use injekt::shrub::Instance;
+    /// use injekt2::shard::Instance;
     ///
     /// let mut db = Instance::default();
     /// db.set_key_value("hello".to_string(), "world".to_string());
@@ -948,9 +1088,25 @@ pub mod file_manip {
     pub struct KnownFile {
         pub(crate) path: String,
         pub(crate) content: Vec<(String, String)>,
+        disk_len: u64,
+        valid_len: u64,
+        base_len: u64,
+        pub(crate) stamp: Option<Stamp>,
     }
 
     impl KnownFile {
+        /// Creates an empty, in-memory handle for `path` without opening a file.
+        pub fn new(path: impl Into<String>) -> Self {
+            Self {
+                path: path.into(),
+                content: Vec::new(),
+                disk_len: 0,
+                valid_len: 0,
+                base_len: 0,
+                stamp: None,
+            }
+        }
+
         /// Creates a new [`KnownFile`] for the given path.
         ///
         /// If the file does not exist it is created as an empty file. If it already
@@ -959,26 +1115,51 @@ pub mod file_manip {
         ///
         /// # Errors
         ///
-        /// Returns [`TErrors::FileCreateError`] if the file cannot be created.
+        /// Returns [`TErrors`] if locking, reading metadata, or file creation fails.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let db = Instance::default();
         /// assert_eq!(db.get_file().get_path(), "./default.dat");
         /// assert!(db.get_file().get_contents().is_empty());
         /// ```
         pub(crate) fn init(path: String) -> Result<Self, TErrors> {
-            // Create the file only if it does not already exist; otherwise leave it untouched.
-            if !std::path::Path::new(&path).exists() {
-                File::create_new(&path).map_err(|_| TErrors::FileCreateError)?;
+            let mut handle = Self::new(path);
+            let _lock = handle.lock(true)?;
+            match handle.current_stamp()? {
+                Some(stamp) => handle.stamp = Some(stamp),
+                None => handle.create_file()?,
             }
-            Ok(Self {
-                path,
-                content: Vec::new(),
-            })
+            Ok(handle)
+        }
+
+        pub(crate) fn lock(&self, exclusive: bool) -> Result<File, TErrors> {
+            reliability::lock(self.get_path_path(), exclusive).map_err(|_| TErrors::FileIOError)
+        }
+
+        pub(crate) fn current_stamp(&self) -> Result<Option<Stamp>, TErrors> {
+            reliability::stamp(self.get_path_path()).map_err(|_| TErrors::FileIOError)
+        }
+
+        pub(crate) fn retarget(&mut self, path: String) {
+            self.path = path;
+            self.stamp = self.current_stamp().ok().flatten();
+        }
+
+        pub(crate) fn reload(&mut self, stamp: Option<Stamp>) -> Result<(), TErrors> {
+            if stamp.is_some() {
+                self.read_file()?;
+            } else {
+                self.content.clear();
+                self.disk_len = 0;
+                self.valid_len = 0;
+                self.base_len = 0;
+            }
+            self.stamp = stamp;
+            Ok(())
         }
 
         /// Deletes the file at `self.path` from disk.
@@ -990,13 +1171,13 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
-        /// let db = Instance::default();
-        /// db.get_file().blank().unwrap(); // file is now removed from disk
+        /// let mut db = Instance::default();
+        /// db.file_blank().unwrap(); // file is now removed from disk
         /// ```
         pub(crate) fn blank(&self) -> Result<(), TErrors> {
-            std::fs::remove_file(&self.path).map_err(|_| TErrors::FileIOError)
+            reliability::remove_database(self.get_path_path()).map_err(|_| TErrors::FileIOError)
         }
 
         /// Clears the in-memory content vector without touching the file on disk.
@@ -1004,9 +1185,9 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.append_contents("a".to_string(), "1".to_string());
         /// kf.truncate_contents();
         /// assert!(kf.get_contents().is_empty());
@@ -1015,7 +1196,7 @@ pub mod file_manip {
             self.content.clear();
         }
 
-        /// Writes the current in-memory content to a `.tmp` file alongside the `.dat`.
+        /// Writes and syncs the in-memory snapshot to a temporary sibling file.
         ///
         /// Each entry is serialised in a binary length-prefixed format:
         /// - 4 bytes (u32, little-endian): byte length of the key
@@ -1029,82 +1210,124 @@ pub mod file_manip {
         /// # Errors
         ///
         /// Returns [`TErrors`] if the temp file cannot be created, written, or flushed.
-        fn run_temp(&self) -> Result<(), TErrors> {
-            let mut wrapped_path: &Path = &Path::new(&self.path);
-
-            let new_ext = wrapped_path.with_extension("tmp");
-
-            wrapped_path = new_ext.as_path();
-
+        fn run_temp(&self, temp: &Path, legacy: bool) -> Result<u64, TErrors> {
             let temp_file = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(wrapped_path)
+                .create_new(true)
+                .open(temp)
                 .map_err(|_| TErrors::TempCreate)?;
-
             let mut writer = BufWriter::new(temp_file);
-
-            for (key, val) in &self.content {
-                // Serialise each key-value pair in binary length-prefixed format.
-                let key_bytes = key.as_bytes();
-                let val_bytes = val.as_bytes();
-
-                writer
-                    .write_all(&(key_bytes.len() as u32).to_le_bytes())
-                    .map_err(|_| TErrors::WriteBytesError)?;
-                writer
-                    .write_all(key_bytes)
-                    .map_err(|_| TErrors::WriteBytesError)?;
-                writer
-                    .write_all(&(val_bytes.len() as u32).to_le_bytes())
-                    .map_err(|_| TErrors::WriteBytesError)?;
-                writer
-                    .write_all(val_bytes)
-                    .map_err(|_| TErrors::WriteBytesError)?;
-            }
-
+            storage::write_snapshot(&mut writer, &self.content, legacy)?;
             writer.flush().map_err(|_| TErrors::FlushError)?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|_| TErrors::FlushError)?;
+            writer
+                .get_ref()
+                .metadata()
+                .map(|m| m.len())
+                .map_err(|_| TErrors::FileIOError)
+        }
 
+        pub(crate) fn create_file(&mut self) -> Result<(), TErrors> {
+            let target = reliability::canonical_database(self.get_path_path())
+                .map_err(|_| TErrors::FilePathError)?;
+            let temp = reliability::temporary(&target);
+            let len = self.publish_snapshot(&target, &temp, false)?;
+            self.disk_len = len;
+            self.valid_len = len;
+            self.base_len = len;
+            self.stamp = self.current_stamp().ok().flatten();
             Ok(())
         }
 
-        /// Renames every `.tmp` file in the current working directory to `.dat`.
-        ///
-        /// The rename is atomic on most operating systems, so the `.dat` file is
-        /// never left in a partially-written state. Any existing `.dat` file with
-        /// the same stem is replaced atomically.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`TErrors`] if the directory cannot be read or a rename fails.
-        fn replace_temp(&self) -> Result<(), TErrors> {
-            let tmp_path = Path::new(&self.path).with_extension("tmp");
-            std::fs::rename(&tmp_path, &self.path).map_err(|_| TErrors::RenameError)
+        pub(crate) fn export_legacy(&self, destination: &Path) -> Result<(), TErrors> {
+            let lock = reliability::lock(destination, true).map_err(|_| TErrors::FileIOError)?;
+            let target =
+                reliability::canonical_database(destination).map_err(|_| TErrors::FilePathError)?;
+            if reliability::stamp(&target)
+                .map_err(|_| TErrors::FileIOError)?
+                .is_some()
+            {
+                return Err(TErrors::FileCreateError);
+            }
+            let temp = reliability::temporary(&target);
+            self.publish_snapshot(&target, &temp, true)?;
+            drop(lock);
+            Ok(())
         }
 
-        /// Persists the in-memory content to disk.
-        ///
-        /// Internally this calls [`KnownFile::run_temp`] to write a `.tmp` file and
-        /// then [`KnownFile::replace_temp`] to atomically rename it to `.dat`.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`TErrors::TempCreate`] if writing the temp file fails, or
-        /// [`TErrors::TempReplace`] if the rename step fails.
-        ///
-        /// # Example
-        ///
-        /// ```no_run
-        /// use injekt::shrub::Instance;
-        ///
-        /// let mut db = Instance::default();
-        /// db.set_key_value("key".to_string(), "value".to_string());
-        /// db.write_pair().unwrap(); // content is now on disk
-        /// ```
-        pub(crate) fn create_file(&self) -> Result<(), TErrors> {
-            self.run_temp().map_err(|_| TErrors::TempCreate)?;
-            self.replace_temp().map_err(|_| TErrors::TempReplace)?;
+        fn publish_snapshot(
+            &self,
+            target: &Path,
+            temp: &Path,
+            legacy: bool,
+        ) -> Result<u64, TErrors> {
+            let result = self.run_temp(temp, legacy).and_then(|len| {
+                reliability::publish(temp, target).map_err(|_| TErrors::TempReplace)?;
+                Ok(len)
+            });
+            if result.is_err() && result != Err(TErrors::TempCreate) {
+                let _ = std::fs::remove_file(temp);
+            }
+            result
+        }
+
+        pub(crate) fn should_compact(&self) -> bool {
+            self.valid_len.saturating_sub(self.base_len) >= self.base_len.max(1024 * 1024)
+        }
+
+        pub(crate) fn persist_change(
+            &mut self,
+            change: Change<'_>,
+            snapshot: bool,
+        ) -> Result<(), TErrors> {
+            if snapshot || self.base_len == 0 {
+                let mut updated = Self::new(&self.path);
+                updated.content = self.content.clone();
+                change.apply(&mut updated.content);
+                updated.create_file()?;
+                *self = updated;
+            } else {
+                if self.stamp.is_none() {
+                    self.create_file()?;
+                }
+                self.append_change(&change)?;
+                change.apply(&mut self.content);
+                self.stamp = self.current_stamp().ok().flatten();
+            }
+            Ok(())
+        }
+
+        fn append_change(&mut self, change: &Change<'_>) -> Result<(), TErrors> {
+            let bytes = change.encode()?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&self.path)
+                .map_err(|_| TErrors::WriteBytesError)?;
+            let actual = file.metadata().map_err(|_| TErrors::FileIOError)?.len();
+            if actual != self.disk_len {
+                return Err(TErrors::SnapshotConflict);
+            }
+            if self.valid_len != actual {
+                file.set_len(self.valid_len)
+                    .map_err(|_| TErrors::WriteBytesError)?;
+                self.disk_len = self.valid_len;
+            }
+            file.seek(SeekFrom::Start(self.valid_len))
+                .map_err(|_| TErrors::WriteBytesError)?;
+            let result = file
+                .write_all(&bytes)
+                .map_err(|_| TErrors::WriteBytesError)
+                .and_then(|_| file.sync_all().map_err(|_| TErrors::FlushError));
+            if let Err(err) = result {
+                // A later open can still recover a partial trailing frame.
+                let _ = file.set_len(self.valid_len).and_then(|_| file.sync_all());
+                return Err(err);
+            }
+            self.valid_len += bytes.len() as u64;
+            self.disk_len = self.valid_len;
             Ok(())
         }
 
@@ -1112,20 +1335,19 @@ pub mod file_manip {
         ///
         /// The file is opened fresh by path on every call, so the result always
         /// reflects the current state on disk regardless of previous writes.
-        /// The file is parsed using the binary length-prefixed format written by
-        /// [`KnownFile::run_temp`]: each record is a u32 key-length, the key bytes,
-        /// a u32 value-length, and the value bytes (all little-endian). Truncated or
-        /// malformed records at the end of the buffer are silently ignored.
+        /// Replays length-prefixed records and incremental edits in file order.
+        /// An incomplete final record is ignored and removed on the next append;
+        /// complete records with invalid UTF-8 are rejected.
         ///
         /// # Errors
         ///
         /// Returns [`TErrors::ReadBytesError`] if the file cannot be opened or read.
-        /// Returns [`TErrors::ContentsEmpty`] if the file is empty.
+        /// Returns [`TErrors::CorruptData`] if a complete frame fails verification.
         ///
         /// # Example
         ///
         /// ```no_run
-        /// use injekt::shrub::Instance;
+        /// use injekt2::shard::Instance;
         ///
         /// let mut db = Instance::default();
         /// db.set_key_value("lang".to_string(), "Rust".to_string());
@@ -1137,65 +1359,12 @@ pub mod file_manip {
         /// assert_eq!(db2.get_file().get_contents()[0].0, "lang");
         /// ```
         pub(crate) fn read_file(&mut self) -> Result<(), TErrors> {
-            // Open the .dat file fresh by path to avoid stale handles after atomic renames.
-            let mut fresh_file = File::open(&self.path).map_err(|_| TErrors::ReadBytesError)?;
-
-            let capacity = fresh_file
-                .metadata()
-                .map(|m| m.len() as usize)
-                .unwrap_or(256);
-            let mut buffer = Vec::with_capacity(capacity);
-            fresh_file
-                .read_to_end(&mut buffer)
-                .map_err(|_| TErrors::ReadBytesError)?;
-
-            if buffer.is_empty() {
-                return Err(TErrors::ContentsEmpty);
-            }
-
-            // Deserialise the binary length-prefixed format directly into self.content.
-            self.content.clear();
-            let mut cursor: usize = 0;
-
-            while cursor + 4 <= buffer.len() {
-                // Read the key length prefix.
-                let key_len = u32::from_le_bytes(
-                    buffer[cursor..cursor + 4]
-                        .try_into()
-                        .map_err(|_| TErrors::ReadBytesError)?,
-                ) as usize;
-                cursor += 4;
-
-                if cursor + key_len > buffer.len() {
-                    break;
-                }
-                let key = std::str::from_utf8(&buffer[cursor..cursor + key_len])
-                    .map_err(|_| TErrors::ReadBytesError)?
-                    .to_owned();
-                cursor += key_len;
-
-                if cursor + 4 > buffer.len() {
-                    break;
-                }
-                // Read the value length prefix.
-                let val_len = u32::from_le_bytes(
-                    buffer[cursor..cursor + 4]
-                        .try_into()
-                        .map_err(|_| TErrors::ReadBytesError)?,
-                ) as usize;
-                cursor += 4;
-
-                if cursor + val_len > buffer.len() {
-                    break;
-                }
-                let value = std::str::from_utf8(&buffer[cursor..cursor + val_len])
-                    .map_err(|_| TErrors::ReadBytesError)?
-                    .to_owned();
-                cursor += val_len;
-
-                self.content.push((key, value));
-            }
-
+            let bytes = std::fs::read(&self.path).map_err(|_| TErrors::ReadBytesError)?;
+            let (content, valid_len, base_len) = storage::replay(&bytes)?;
+            self.content = content;
+            self.disk_len = bytes.len() as u64;
+            self.valid_len = valid_len;
+            self.base_len = base_len;
             Ok(())
         }
 
@@ -1204,13 +1373,17 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let kf = KnownFile { path: "./mydb.dat".to_string(), content: Vec::new() };
+        /// let kf = KnownFile::new("./mydb.dat");
         /// assert_eq!(kf.get_path(), "./mydb.dat");
         /// ```
         pub fn get_path(&self) -> &str {
             &self.path
+        }
+
+        pub fn get_path_path(&self) -> &Path {
+            &std::path::Path::new(self.get_path())
         }
 
         /// Replaces the stored file path.
@@ -1220,9 +1393,9 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./old.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./old.dat");
         /// kf.set_path("./new.dat".to_string());
         /// assert_eq!(kf.get_path(), "./new.dat");
         /// ```
@@ -1235,9 +1408,9 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.append_contents("a".to_string(), "1".to_string());
         /// assert_eq!(kf.get_contents(), [("a".to_string(), "1".to_string())]);
         /// ```
@@ -1250,9 +1423,9 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.set_contents(vec![("x".to_string(), "10".to_string())]);
         /// assert_eq!(kf.get_contents().len(), 1);
         /// ```
@@ -1262,14 +1435,16 @@ pub mod file_manip {
 
         /// Appends a single key-value pair to the in-memory content.
         ///
-        /// This does **not** write to disk. Call [`KnownFile::create_file`] to persist.
+        /// This does **not** write to disk. To persist a handle's contents, pass it
+        /// to [`crate::shard::Instance::set_file`] and call
+        /// [`crate::shard::Instance::write_all`].
         ///
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.append_contents("version".to_string(), "1.0".to_string());
         /// assert_eq!(kf.get_contents().len(), 1);
         /// ```
@@ -1277,16 +1452,22 @@ pub mod file_manip {
             self.content.push((key, value));
         }
 
+        pub fn extend_contents(&mut self, content: &[(String, String)]) {
+            self.content.extend_from_slice(content);
+        }
+
         /// Removes all entries whose key matches `key` from the in-memory content.
         ///
-        /// This does **not** write to disk. Call [`KnownFile::create_file`] to persist.
+        /// This does **not** write to disk. To persist a handle's contents, pass it
+        /// to [`crate::shard::Instance::set_file`] and call
+        /// [`crate::shard::Instance::write_all`].
         ///
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.append_contents("keep".to_string(), "this".to_string());
         /// kf.append_contents("remove".to_string(), "me".to_string());
         /// kf.remove_contents("remove");
@@ -1301,7 +1482,9 @@ pub mod file_manip {
         /// in the content vector. If the key does not exist,
         /// [`TErrors::IndexError`] is returned.
         ///
-        /// This does **not** write to disk. Call [`KnownFile::create_file`] to persist.
+        /// This does **not** write to disk. To persist a handle's contents, pass it
+        /// to [`crate::shard::Instance::set_file`] and call
+        /// [`crate::shard::Instance::write_all`].
         ///
         /// # Errors
         ///
@@ -1310,21 +1493,418 @@ pub mod file_manip {
         /// # Example
         ///
         /// ```
-        /// use injekt::file_manip::KnownFile;
+        /// use injekt2::file_manip::KnownFile;
         ///
-        /// let mut kf = KnownFile { path: "./data.dat".to_string(), content: Vec::new() };
+        /// let mut kf = KnownFile::new("./data.dat");
         /// kf.append_contents("score".to_string(), "10".to_string());
         /// kf.update_by_key("score".to_string(), "99".to_string()).unwrap();
         /// assert_eq!(kf.get_contents()[0].1, "99");
         /// ```
         pub fn update_by_key(&mut self, key: String, new_value: String) -> Result<(), TErrors> {
-            let Some(key_index) = self.content.iter().position(|x| x.0 == key) else {
+            let Some(key_index) = self.content.iter().position(|(x, _)| *x == key) else {
                 return Err(TErrors::IndexError);
             };
 
             self.content[key_index] = (key, new_value);
 
             Ok(())
+        }
+    }
+}
+
+/// In-memory files, collections, and borrowed views of their key-value pairs.
+pub mod local {
+    use crate::shard::TErrors;
+
+    use super::shard::Instance;
+
+    /// A labeled collection of owned in-memory files.
+    pub struct LocalFileCollection {
+        pub label: String,
+        pub files: Vec<LocalFile>,
+    }
+
+    impl LocalFileCollection {
+        pub fn set_label(&mut self, label: String) {
+            self.label = label
+        }
+
+        pub fn set_files(&mut self, files: Vec<LocalFile>) {
+            self.files = files
+        }
+
+        pub fn get_label(&self) -> &str {
+            &self.label
+        }
+
+        pub fn get_files(&self) -> &[LocalFile] {
+            &self.files
+        }
+
+        pub fn append_files(&mut self, file: LocalFile) {
+            self.files.push(file);
+        }
+
+        pub fn extend_files(&mut self, files: &[LocalFile]) {
+            self.files.extend_from_slice(files);
+        }
+    }
+
+    /// An owned, named set of key-value pairs held in memory.
+    #[derive(Clone)]
+    pub struct LocalFile {
+        pub title: String,
+        pub content: Vec<(String, String)>,
+    }
+
+    impl From<Instance> for LocalFile {
+        fn from(value: Instance) -> Self
+        where
+            Self: Sized,
+        {
+            let Ok(title) = value.get_file_name() else {
+                panic!("TErrors::FilePathError")
+            };
+
+            let content = value.get_file_content().to_vec();
+
+            Self { title, content }
+        }
+    }
+
+    impl LocalFile {
+        pub fn get_title(&self) -> &str {
+            &self.title
+        }
+
+        pub fn get_content(&self) -> &[(String, String)] {
+            &self.content
+        }
+
+        pub fn set_title(&mut self, title: String) {
+            self.title = title
+        }
+
+        pub fn set_content(&mut self, content: &[(String, String)]) {
+            self.content = content.to_vec()
+        }
+
+        pub fn append_content(&mut self, pair: (String, String)) {
+            self.content.push(pair);
+        }
+
+        pub fn extend_content(&mut self, pairs: &[(String, String)]) {
+            self.content.extend_from_slice(pairs);
+        }
+
+        pub fn delete_content(&mut self, key: String) {
+            self.content.retain(|(x, _)| *x != key);
+        }
+
+        pub fn update_content(&mut self, pair: (String, String)) {
+            self.content.retain(|(key, _)| pair.0 != *key);
+            self.append_content(pair);
+        }
+
+        /// Clones both in-memory buffers without reading from disk.
+        pub fn dual_read(
+            &mut self,
+            instance: Instance,
+        ) -> (Vec<(String, String)>, Vec<(String, String)>) {
+            let local_data = self.get_content().to_vec();
+            let instance_data = instance.get_file_content().to_vec();
+            (local_data, instance_data)
+        }
+        /// Appends locally, then attempts to write the pair through the instance.
+        pub fn dual_write(
+            &mut self,
+            mut instance: Instance,
+            pair: (String, String),
+        ) -> Result<(), TErrors> {
+            let (key, value) = pair.clone();
+            self.append_content(pair);
+            instance.set_key_value(key, value);
+            instance.write_pair()?;
+            Ok(())
+        }
+        /// Removes matching local pairs, then deletes the key on disk.
+        pub fn dual_delete(
+            &mut self,
+            mut instance: Instance,
+            pair: (String, String),
+        ) -> Result<(), TErrors> {
+            let (key, value) = pair;
+            self.delete_content(key.clone());
+            instance.set_key_value(key, value);
+            instance.delete_pair()?;
+            Ok(())
+        }
+        /// Updates local contents, then updates the existing in-memory and on-disk pair.
+        pub fn dual_update(
+            &mut self,
+            mut instance: Instance,
+            pair: (String, String),
+        ) -> Result<(), TErrors> {
+            let (key, value) = pair.clone();
+            self.update_content(pair);
+            if !instance
+                .get_file_content()
+                .iter()
+                .any(|(existing, _)| existing == &key)
+            {
+                return Err(TErrors::IndexError);
+            }
+            instance.set_key_value(key, value);
+            instance.update_pair()?;
+
+            Ok(())
+        }
+    }
+
+    /// An ordered collection of named blobs.
+    ///
+    /// The collection owns the blobs, but the slices inside each [`Blob`]
+    /// remain borrowed. Titles and labels are case-sensitive. Duplicate titles
+    /// are allowed; title-based operations use the first match.
+    ///
+    /// ```
+    /// use injekt2::local::{Blob, BlobCollection};
+    ///
+    /// let settings = [("theme".to_owned(), "dark".to_owned())];
+    /// let mut blob = Blob::new("ui", "preferences");
+    /// blob.append_content(&settings);
+    ///
+    /// let mut blobs = BlobCollection::new();
+    /// blobs.push(blob);
+    /// assert_eq!(
+    ///     blobs.get("preferences").unwrap().search_content("theme"),
+    ///     Some(settings.as_slice()),
+    /// );
+    /// ```
+    #[derive(Debug, Default)]
+    pub struct BlobCollection<'a> {
+        /// Blobs in insertion order.
+        pub collection: Vec<Blob<'a>>,
+    }
+
+    impl<'a> BlobCollection<'a> {
+        /// Creates an empty collection.
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Returns the number of blobs.
+        pub fn len(&self) -> usize {
+            self.collection.len()
+        }
+
+        /// Returns whether the collection has no blobs.
+        pub fn is_empty(&self) -> bool {
+            self.collection.is_empty()
+        }
+
+        /// Returns the blobs in insertion order.
+        pub fn as_slice(&self) -> &[Blob<'a>] {
+            &self.collection
+        }
+
+        /// Adds one blob to the end of the collection.
+        pub fn push(&mut self, blob: Blob<'a>) {
+            self.collection.push(blob);
+        }
+
+        /// Adds blobs to the end of the collection in iterator order.
+        pub fn extend(&mut self, blobs: impl IntoIterator<Item = Blob<'a>>) {
+            self.collection.extend(blobs);
+        }
+
+        /// Iterates over the blobs in insertion order.
+        pub fn iter(&self) -> std::slice::Iter<'_, Blob<'a>> {
+            self.collection.iter()
+        }
+
+        /// Returns the first blob whose title matches, or `None`.
+        pub fn get(&self, title: &str) -> Option<&Blob<'a>> {
+            self.iter().find(|blob| blob.get_title() == title)
+        }
+
+        /// Returns mutable access to the first blob whose title matches, or `None`.
+        pub fn get_mut(&mut self, title: &str) -> Option<&mut Blob<'a>> {
+            self.collection
+                .iter_mut()
+                .find(|blob| blob.get_title() == title)
+        }
+
+        /// Iterates over blobs with the given label in insertion order.
+        pub fn by_label<'b>(&'b self, label: &'b str) -> impl Iterator<Item = &'b Blob<'a>> + 'b {
+            self.iter().filter(move |blob| blob.get_label() == label)
+        }
+
+        /// Replaces the first matching blob in place and returns the previous one.
+        ///
+        /// Returns `None` without changing the collection when the title is absent.
+        pub fn replace(&mut self, title: &str, blob: Blob<'a>) -> Option<Blob<'a>> {
+            let slot = self.get_mut(title)?;
+            Some(std::mem::replace(slot, blob))
+        }
+
+        /// Removes and returns the first blob whose title matches.
+        ///
+        /// The other blobs keep their relative order. An absent title returns `None`.
+        pub fn remove(&mut self, title: &str) -> Option<Blob<'a>> {
+            let index = self.iter().position(|blob| blob.get_title() == title)?;
+            Some(self.collection.remove(index))
+        }
+    }
+
+    /// A named, ordered group of borrowed key-value slices.
+    ///
+    /// The source data must outlive the blob. Adding or replacing a slice does not
+    /// clone its pairs or strings. Lookup by title uses the key of the first pair
+    /// in each slice, not this blob's title or a source file's title. Empty slices
+    /// can be stored, but are skipped by title-based operations.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use injekt2::local::{Blob, LocalFile};
+    ///
+    /// let file = LocalFile {
+    ///     title: "preferences.dat".into(),
+    ///     content: vec![("theme".into(), "dark".into())],
+    /// };
+    /// let mut blob = Blob::new("ui", "preferences");
+    /// blob.append_content(file.get_content());
+    /// assert_eq!(blob.search_content("theme"), Some(file.get_content()));
+    /// ```
+    #[derive(Debug, Default)]
+    pub struct Blob<'a> {
+        /// The label used to group or categorize this blob.
+        pub label: String,
+        /// The name of this blob, independent of the titles of its slices.
+        pub title: String,
+        /// Borrowed slices in insertion order.
+        pub content: Vec<&'a [(String, String)]>,
+    }
+
+    impl<'a> Blob<'a> {
+        /// Creates an empty blob with the given label and title.
+        pub fn new(label: impl Into<String>, title: impl Into<String>) -> Self {
+            Self {
+                label: label.into(),
+                title: title.into(),
+                content: Vec::new(),
+            }
+        }
+
+        /// Borrows each file's contents in collection order, using the collection's label.
+        pub fn from_collection(
+            title: impl Into<String>,
+            collection: &'a LocalFileCollection,
+        ) -> Self {
+            Self {
+                label: collection.get_label().to_owned(),
+                title: title.into(),
+                content: collection
+                    .get_files()
+                    .iter()
+                    .map(LocalFile::get_content)
+                    .collect(),
+            }
+        }
+
+        /// Replaces this blob's label.
+        pub fn set_label(&mut self, label: String) {
+            self.label = label;
+        }
+
+        /// Replaces this blob's title.
+        pub fn set_title(&mut self, title: String) {
+            self.title = title;
+        }
+
+        /// Replaces all stored slices without copying their contents.
+        pub fn set_content(&mut self, content: Vec<&'a [(String, String)]>) {
+            self.content = content;
+        }
+
+        /// Returns this blob's label.
+        pub fn get_label(&self) -> &str {
+            &self.label
+        }
+
+        /// Returns this blob's title.
+        pub fn get_title(&self) -> &str {
+            &self.title
+        }
+
+        /// Returns the borrowed slices in insertion order.
+        pub fn get_content(&self) -> &[&'a [(String, String)]] {
+            &self.content
+        }
+
+        /// Appends one slice without copying its contents.
+        pub fn append_content(&mut self, content: &'a [(String, String)]) {
+            self.content.push(content);
+        }
+
+        /// Appends slices in iterator order without copying their contents.
+        pub fn extend_content(
+            &mut self,
+            content: impl IntoIterator<Item = &'a [(String, String)]>,
+        ) {
+            self.content.extend(content);
+        }
+
+        /// Removes every slice whose pairs equal `content`.
+        pub fn delete_content(&mut self, content: &[(String, String)]) {
+            self.content.retain(|stored| *stored != content);
+        }
+
+        /// Returns the first slice whose first pair has the given key.
+        pub fn search_content(&self, title: impl AsRef<str>) -> Option<&'a [(String, String)]> {
+            self.content_index(title.as_ref())
+                .map(|index| self.content[index])
+        }
+
+        /// Removes and returns the first slice whose first pair has the given key.
+        pub fn remove_by_title(
+            &mut self,
+            title: impl AsRef<str>,
+        ) -> Option<&'a [(String, String)]> {
+            let index = self.content_index(title.as_ref())?;
+            Some(self.content.remove(index))
+        }
+
+        /// Iterates over every pair in slice order without allocating a new vector.
+        pub fn iter_pairs(&self) -> impl Iterator<Item = &'a (String, String)> + '_ {
+            self.content.iter().flat_map(|slice| slice.iter())
+        }
+
+        /// Replaces the first slice that matches `title`, preserving its position.
+        ///
+        /// Future lookup uses the replacement slice's first key. An empty replacement
+        /// remains stored but cannot be found by title.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`TErrors::PairNotFound`] if no slice matches, leaving the blob unchanged.
+        pub fn update_content(
+            &mut self,
+            title: impl AsRef<str>,
+            content: &'a [(String, String)],
+        ) -> Result<(), TErrors> {
+            let index = self
+                .content_index(title.as_ref())
+                .ok_or(TErrors::PairNotFound)?;
+            self.content[index] = content;
+            Ok(())
+        }
+
+        fn content_index(&self, title: &str) -> Option<usize> {
+            self.content
+                .iter()
+                .position(|slice| slice.first().is_some_and(|(key, _)| key == title))
         }
     }
 }

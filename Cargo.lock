@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "injekt"
-version = "1.3.5"
+name = "injekt2"
+version = "0.8.0"
