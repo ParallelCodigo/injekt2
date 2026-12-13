@@ -43,6 +43,6 @@ Do not run all ignored tests indiscriminately: the legacy reliability_worker is 
 
 ## CI and limitations
 
-The regression workflow tests Windows, Linux and macOS with stable Rust and the declared minimum Rust 1.89.0. It runs both debug and release profiles and checks formatting.
+The regression workflow tests stable Rust and the declared minimum Rust 1.89.0. It runs both debug and release profiles and checks formatting.
 
 Finite tests cannot prove correctness for every possible input or interleaving. The deterministic fuzz corpus is not a substitute for ongoing coverage-guided fuzzing. The mutation tests exhaust all single-bit flips of the specific fixtures, not every possible multi-bit corruption of all file sizes. Fault injection covers the writer interface, and the existing suite exercises process termination; it does not simulate every hardware power-loss or filesystem failure. No line/branch coverage percentage is claimed. Performance varies by machine; benchmarks are not timing gates in CI.

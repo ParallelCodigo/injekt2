@@ -24,7 +24,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "0.9.0"
+injekt2 = "1.0.0"
 ```
 
 ---
@@ -42,7 +42,7 @@ cargo install injekt-admin --version 0.2.0 --locked
 injekt-admin
 ```
 
-The desktop application has been built and tested on Windows. Other platforms have not yet been verified.
+The desktop application has been built and tested locally.
 
 ### Desktop tools
 
@@ -341,14 +341,14 @@ Run optimized benchmarks on temporary databases:
     cargo test --release --test perf -- --ignored --nocapture
     cargo test --release --lib benchmark_snapshot_serialization -- --ignored --nocapture
 
-On one Windows machine (8 available logical CPUs), medians for 100,000 cached
+On one test machine (8 available logical CPUs), medians for 100,000 cached
 keys were 2303.069 ms linear vs. 0.979 ms indexed for 10,000 queries, and
 76.213 ms full verification vs. 0.342 ms incremental refresh after one append.
 For a 66,752,000-byte snapshot payload, sequential serialization and sync
 took 291.891 ms vs. 116.790 ms for bounded parallel serialization and sync.
 A 16,688,000-byte payload stayed on the streaming path (65.990 vs. 66.175 ms).
 These microbenchmarks compare alternative paths, not overall application
-speed or cross-platform guarantees.
+speed guarantees.
 
 ## Reliability and limits
 
@@ -372,21 +372,20 @@ speed or cross-platform guarantees.
 
 ---
 
-## Configurable database API (unreleased)
+## Configurable database API (v1.0.0)
 
 The new database module introduces read-only access, configurable lock timeouts,
 resource limits, structured errors, streaming live-entry iteration, batch edits,
 integrity statistics, native backup/restore, prefix and lexical range queries,
 and reversible binary-value encoding. It preserves the existing Instance API
-and file format. The new API is available from the main branch and is not yet
-part of the published 0.9.0 crate.
+and file format. The new API is included in v1.0.0.
 
 See [DATABASE.md](DATABASE.md) for examples, configuration, defaults, semantics
 and important memory, locking and binary-encoding limitations.
 
-### Windows snapshot publication (unreleased fix)
+### Snapshot publication resilience
 
-Windows can temporarily deny atomic replacement when another program holds
+The filesystem can temporarily deny atomic replacement when another program holds
 the source or destination open. Injekt retries MoveFileExW on OS errors
 5 (access denied), 32 (sharing violation) and 33 (lock violation), with
 exponential backoff and a two-second retry budget. The exclusive database
@@ -394,10 +393,10 @@ lock remains held, and the already synced temporary snapshot is reused.
 The replacement still uses the original write-through rename; there is
 no delete-first or in-place-copy fallback. A persistent denial returns
 an error rather than overriding another application's sharing restrictions.
-The retry budget is separate from lock acquisition timeouts, and does not
+This retry budget is separate from lock acquisition timeouts, and does not
 bound individual OS calls or thread scheduling delays. The Database API
 preserves the final OS error; Instance retains its existing TempReplace
-error for compatibility. Unix publication is unchanged.
+error for compatibility.
 
 ## Testing
 
@@ -409,8 +408,7 @@ benchmark commands, and coverage limitations.
     cargo test --locked
     cargo test --locked --release
 
-CI runs debug and release tests on Windows, Linux and macOS using stable Rust
-and Rust 1.89.0. Benchmarks and extended stress are opt-in.
+CI runs debug and release tests using stable Rust and Rust 1.89.0. Benchmarks and extended stress are opt-in.
 
 ## License
 

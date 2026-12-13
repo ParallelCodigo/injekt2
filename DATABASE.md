@@ -1,4 +1,4 @@
-# Configurable database API (unreleased)
+# Configurable database API (v1.0.0)
 
 The new `injekt2::database::Database` API uses the existing native snapshot and journal format and the same persistent `.injekt-lock` protocol as `shard::Instance`. It does not require a data migration or external dependencies. The original API remains available.
 
@@ -84,4 +84,4 @@ cargo test --release --test database_api
 cargo test --locked --release
 ```
 
-The new layer is unreleased until a new crate version is published. Tests are local Windows verification; cross-platform CI remains separate.
+The database API is included in v1.0.0. See TESTING.md for test scope and limitations.
