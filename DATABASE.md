@@ -85,3 +85,20 @@ cargo test --locked --release
 ```
 
 The database API is included in v1.0.0. See TESTING.md for test scope and limitations.
+
+## Additions in 1.1.0
+
+Database::transaction applies a trusted Rust callback to the latest validated
+snapshot while holding the configured exclusive lock. Errors and resource
+limit failures before publication leave the old data intact. The callback
+must not reenter the database. Limits constrain the committed result, not
+arbitrary allocations inside a callback. This is a whole-snapshot operation;
+the journal checkpoint threshold is not used for it.
+
+Database::create_new and Database::export_legacy publish to new destinations
+without overwriting. The typed API is separate: TypedDatabase::create_new,
+open, entries, get, put, remove, transaction, backup and migrate_text. The
+INJ3 format has an explicit text/binary type marker and stores raw bytes
+without encoding expansion. Existing INJ2 files are not converted in place.
+INJ3 uses complete atomic snapshots and does not support incremental replay
+or the legacy Instance API. The typed reader loads all values under limits.

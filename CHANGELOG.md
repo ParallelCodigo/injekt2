@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [1.1.0] - 2026-12-13
+
+- Add configured conflict-checked transaction callbacks, create-new snapshots and legacy export through Database.
+- Add opt-in INJ3 TypedDatabase with explicit text/binary types, raw bytes, checksummed snapshots, atomic publication, resource limits, read-only access, lock timeouts, backup and explicit copy migration.
+- Existing INJ2 databases and encoded binary APIs are unchanged. INJ3 requires the new typed API; writes publish complete snapshots rather than journal frames.
+- Add five integration tests for typed round trips, corruption, migration, old-reader rejection, rollback and configured transactions. Make parallel database API test temporary paths unique.
+
 ## [1.0.0] - 2026-12-13
 
 ### Fixed

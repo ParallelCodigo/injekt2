@@ -1,6 +1,7 @@
 //! Configurable, resource-limited database access using the original Injekt format.
 //! The legacy Instance API is unchanged. Operations coordinate through .injekt-lock.
 mod scan;
+mod typed;
 use crate::{reliability, shard::TErrors, storage};
 use std::{
     fmt,
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+pub use typed::{TypedDatabase, TypedRows, Value};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type Rows = Vec<(String, String)>;
@@ -370,6 +372,15 @@ fn publish_rows(
     limits: &Limits,
     new_only: bool,
 ) -> Result<()> {
+    publish_rows_format(path, rows, limits, new_only, false)
+}
+fn publish_rows_format(
+    path: &Path,
+    rows: &[(String, String)],
+    limits: &Limits,
+    new_only: bool,
+    legacy: bool,
+) -> Result<()> {
     limits.rows(rows)?;
     if new_only && exists(path)? {
         return Err(Error::AlreadyExists(path.to_owned()));
@@ -382,7 +393,7 @@ fn publish_rows(
         .map_err(|e| ioerr("create temporary snapshot", &temp, e))?;
     let result = (|| {
         let mut w = BufWriter::new(file);
-        storage::write_snapshot_bounded(&mut w, rows, false)?;
+        storage::write_snapshot_bounded(&mut w, rows, legacy)?;
         w.flush().map_err(|e| ioerr("flush snapshot", &temp, e))?;
         w.get_ref()
             .sync_all()
@@ -624,6 +635,36 @@ impl Database {
         }
         publish_rows(&self.path, &state.finish(), &self.options.limits, false)
     }
+    /// Create a new database atomically, without overwriting an existing path.
+    pub fn create_new(
+        path: impl AsRef<Path>,
+        options: Options,
+        rows: &[(String, String)],
+    ) -> Result<Self> {
+        options.validate()?;
+        if options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let path = canonical(path.as_ref())?;
+        let db = Self { path, options };
+        let _g = db.guard(true)?;
+        publish_rows(&db.path, rows, &db.options.limits, true)?;
+        Ok(db)
+    }
+    /// Edit a fully validated committed snapshot under the configured exclusive lock.
+    /// The callback must not reenter this database. A callback error or limit
+    /// violation prevents publication. All writes use the existing atomic format.
+    /// This callback is trusted Rust code; limits constrain the committed result,
+    /// not arbitrary allocations performed inside the callback.
+    pub fn transaction<T>(&self, edit: impl FnOnce(&mut Rows) -> Result<T>) -> Result<T> {
+        let _g = self.guard(true)?;
+        let mut scan = self.scan()?;
+        let mut rows = scan.collect()?;
+        drop(scan);
+        let value = edit(&mut rows)?;
+        publish_rows(&self.path, &rows, &self.options.limits, false)?;
+        Ok(value)
+    }
     pub fn checkpoint(&self) -> Result<()> {
         self.batch(std::iter::empty())
     }
@@ -651,6 +692,13 @@ impl Database {
         let dest = canonical(destination.as_ref())?;
         let _g = lock(&dest, true, self.options.lock_timeout)?;
         publish_rows(&dest, &rows, &self.options.limits, true)
+    }
+    /// Export a validated logical snapshot in the original legacy text format.
+    pub fn export_legacy(&self, destination: impl AsRef<Path>) -> Result<()> {
+        let rows = self.entries()?;
+        let dest = canonical(destination.as_ref())?;
+        let _g = lock(&dest, true, self.options.lock_timeout)?;
+        publish_rows_format(&dest, &rows, &self.options.limits, true, true)
     }
     /// Restore a validated backup into a new destination, never overwrite.
     pub fn restore(

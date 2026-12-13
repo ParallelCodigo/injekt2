@@ -12,13 +12,15 @@ use std::{
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "injekt-api2-{}-{}",
+            "injekt-api2-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&p).unwrap();
         Self(p)

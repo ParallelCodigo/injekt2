@@ -24,7 +24,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "1.0.0"
+injekt2 = "1.1.0"
 ```
 
 ---
@@ -397,6 +397,27 @@ This retry budget is separate from lock acquisition timeouts, and does not
 bound individual OS calls or thread scheduling delays. The Database API
 preserves the final OS error; Instance retains its existing TempReplace
 error for compatibility.
+
+## Native typed snapshots (1.1)
+
+For raw binary values without hex expansion, use the opt-in INJ3 format:
+
+    use injekt2::database::{TypedDatabase, Value, Options};
+    let db = TypedDatabase::create_new("typed.inj3", Options::default(), &vec![])?;
+    db.put("image", Value::Binary(vec![0, 255, 128]))?;
+    db.put("name", Value::Text("example".into()))?;
+
+The original INJ2 format and string APIs remain supported. INJ3 stores a
+type marker, UTF-8 key and raw value bytes. It uses checksummed, atomic
+complete snapshots, not incremental journals, and loads live values in memory.
+Older readers reject INJ3. TypedDatabase::migrate_text copies into a new
+destination and never overwrites the source. Hex decoding during migration
+is explicit and can interpret matching text values as binary; the default
+recommended behavior is to preserve literal text.
+
+Database::transaction now supports configured atomic callback edits;
+Database::create_new and export_legacy publish new destinations without
+overwriting. See DATABASE.md for the APIs and limits.
 
 ## Testing
 
