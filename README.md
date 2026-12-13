@@ -24,7 +24,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "0.8.0"
+injekt2 = "0.9.0"
 ```
 
 ---
@@ -304,9 +304,9 @@ The first write to an older file upgrades it. Older Injekt versions cannot
 read new native files; use `export_legacy(path)` to make a separate legacy file
 if needed. Keep a backup before upgrading data you cannot regenerate.
 
-## Unreleased storage optimizations
+## Storage optimizations (v0.9.0)
 
-The development branch adds three optimizations without changing the native
+Version 0.9.0 adds three optimizations without changing the native
 snapshot or journal format or adding dependencies:
 
 - **Hash index:** first-match key lookups and updates use an in-memory hash
@@ -326,13 +326,13 @@ snapshot or journal format or adding dependencies:
   retain the streaming path. Atomic publication and sync guarantees are
   unchanged.
 
-New development-branch APIs:
+New APIs in v0.9.0:
 
     db.read_data()?;
     let value = db.get_cached_value("key"); // expected O(1), no disk I/O
     db.verify_and_refresh()?; // full checksum validation, refuses staged edits
 
-Incremental refresh does not re-check previously validated bytes for latent corruption. Use verify_and_refresh when a full integrity scan is required. The currently published crate remains 0.8.0.
+Incremental refresh does not re-check previously validated bytes for latent corruption. Use verify_and_refresh when a full integrity scan is required.
 
 ### Reproduce the performance checks
 
@@ -364,7 +364,7 @@ speed or cross-platform guarantees.
   attempts an automatic checkpoint when journal bytes reach the larger of
   the snapshot size or 1 MiB. `write_all()` forces a checkpoint and reports
   its outcome. The sync cost is the durability tradeoff for single-key writes.
-- A cold open still reads the entire file. On the development branch, cached key lookups use a hash index; the published 0.8.0 crate uses linear scans.
+- A cold open still reads the entire file. Cached key lookups use a hash index; v0.8.0 used linear scans.
   This is an embedded key-value store, not SQLite: no SQL, indexed disk
   lookups, or transactions across multiple databases. Guarantees depend on
   the OS, filesystem, and drive honoring flushes. This is not a substitute

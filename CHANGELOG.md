@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
-## [Unreleased]
+## [0.9.0] - 2026-12-13
 
 ### Added — Injekt ecosystem
 
@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added GUI installation instructions, feature overview, project links, and limitations to the library README.
 - Recorded the GPUI v0.3.0 migration as locally built and regression-tested, but not yet publicly released.
 
-The companion application is released separately. The library optimizations below are unreleased.
+The companion application is released separately. This library release includes the following optimizations.
 
 ### Performance
 
