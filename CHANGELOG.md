@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased]
+
+### Added — Injekt ecosystem
+
+- Introduced [Injekt Admin](https://github.com/ParallelCodigo/injekt-admin), a standalone desktop GUI for Injekt2 0.8.0, published separately as [`injekt-admin` v0.2.0](https://crates.io/crates/injekt-admin/0.2.0).
+- Added graphical database browsing, key-value editing, advanced search, database visualization, backups, import/export, comparison, atomic transaction editing, monitoring, and maintenance tools.
+- Added visual Data Collections (`Blob`) and Collection Groups (`BlobCollection`) builders with workspace persistence, source-slice management, dependency inspection and Rust code generation.
+
+### Documentation
+
+- Added GUI installation instructions, feature overview, project links, and limitations to the library README.
+- Recorded the GPUI v0.3.0 migration as locally built and regression-tested, but not yet publicly released.
+
+These are companion-application and documentation changes; the Injekt2 library API, crate version and database format are unchanged.
+
 ## [1.3.5]
 ### Functionality 
 - `Instance::write_file_contents` removed 
