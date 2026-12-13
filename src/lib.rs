@@ -25,6 +25,7 @@
 //! db.set_key("name".to_string());
 //! db.delete_pair().unwrap();
 //! ```
+pub mod database;
 mod reliability;
 mod storage;
 

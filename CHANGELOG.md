@@ -8,12 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 ## [Unreleased]
 
+### Added
+
+- Added the opt-in database module with a builder, read-only data access, configurable checkpoint behavior and lock acquisition timeouts, resource limits and contextual structured errors.
+- Added native integrity inspection, recoverable-tail repair, database statistics, non-overwriting logical backups and restoration, hash-indexed atomic batch edits, streaming live-entry callbacks, prefix and lexical range queries, and explicit hex-encoded binary values.
+- Added 15 integration tests, including large batches, legacy interoperation, cross-API contention, resource-limit rollback and corruption/truncation matrices. The existing Instance API and file format remain compatible.
+- Documented the new API, memory tradeoffs and limitations in DATABASE.md. No new dependencies.
+
+
 ### Testing
 
 - Added independent wire-format and CRC fixtures, exhaustive single-bit corruption and torn-frame tests for representative fixtures, deterministic parser fuzzing, and serializer fault injection.
 - Added randomized reference-model verification, concurrent writer and reader tests, panic rollback, and public API contract tests.
 - Added an opt-in extended stress suite, a testing guide, and Windows/Linux/macOS CI for stable Rust and the declared minimum version.
-- No production behavior or file-format changes.
+- The preceding regression-suite expansion did not change production behavior or the file format.
 
 ## [0.9.0] - 2026-12-13
 

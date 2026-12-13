@@ -174,13 +174,13 @@ const fn crc_table() -> [u32; 256] {
 }
 const CRC_TABLE: [u32; 256] = crc_table();
 
-fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ byte) as usize];
     }
     crc
 }
-fn checksum(bytes: &[u8]) -> u32 {
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
     !crc_update(u32::MAX, bytes)
 }
 

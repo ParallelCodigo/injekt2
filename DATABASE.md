@@ -1,0 +1,87 @@
+# Configurable database API (unreleased)
+
+The new `injekt2::database::Database` API uses the existing native snapshot and journal format and the same persistent `.injekt-lock` protocol as `shard::Instance`. It does not require a data migration or external dependencies. The original API remains available.
+
+## Example
+
+```rust
+use injekt2::database::{Database, BatchEdit, Limits, Options};
+use std::time::Duration;
+
+fn main() -> injekt2::database::Result<()> {
+    let db = Database::builder("example.dat")
+        .create_if_missing(true)
+        .lock_timeout(Duration::from_secs(5))
+        .checkpoint_threshold(8 * 1024 * 1024)
+        .limits(Limits { max_value_bytes: 8 * 1024 * 1024, ..Limits::default() })
+        .open()?;
+
+    db.insert("name", "Alice")?;
+    db.put("name", "Bob")?;
+    assert_eq!(db.get("name")?.as_deref(), Some("Bob"));
+
+    db.batch([
+        BatchEdit::Put("account:1".into(), "enabled".into()),
+        BatchEdit::Put("account:2".into(), "disabled".into()),
+    ])?;
+
+    db.for_each(|key, value| {
+        println!("{key}: {value}");
+        Ok(())
+    })?;
+
+    db.put_bytes("binary", &[0, 255, 128])?;
+    assert_eq!(db.get_bytes("binary")?, Some(vec![0, 255, 128]));
+    println!("{:?}", db.inspect()?);
+    db.backup("new-backup.dat")?;
+    Database::restore("new-backup.dat", "new-restored.dat", Options::default())?;
+    Ok(())
+}
+```
+
+## Configuration and access modes
+
+- `read_only(true)` denies changes to the database through this handle, including checkpoint and recovery; backups into a new destination are allowed. The data file is opened read-only, but its directory/lock sidecar must permit coordinated locking. Other cooperating writers may still change the source.
+- `create_if_missing(false)` requires an existing file. Creation, backup and restore publish without overwriting, using a same-directory temporary file and a hard link; the local filesystem must support hard links.
+- `lock_timeout(duration)` bounds the lock acquisition wait, not file I/O, callback duration, or OS scheduling delays. Zero means try once. `blocking_lock()` opts into indefinite OS locking. Default timeout: five seconds.
+- `auto_checkpoint(false)` disables threshold-driven compaction. Limits still trigger compaction when possible. Default journal threshold: 1 MiB.
+- `Limits` bounds file bytes (256 MiB), individual key bytes (1 MiB), individual stored value bytes (16 MiB), live entry count (1,000,000), historical records (2,000,000), cumulative historical key bytes (64 MiB), live key/value payload (256 MiB), and batch edits (1,000,000). Each is configurable. Values are validated before allocating their declared field lengths. Limits are logical sizes, not a process RSS cap; allocation overhead, temporary buffers and caller data require additional memory.
+- Limits belong to the handle, not the database format; old Instance users and other handles do not inherit them. A file exceeding a configured limit is refused, even if compaction could make it smaller.
+
+## API and semantics
+
+| Method | Behavior |
+| --- | --- |
+| insert | Inserts only if absent; bool indicates modification |
+| put | Inserts or updates first match; bool indicates modification |
+| remove | Removes all matching keys; bool indicates modification |
+| get / contains_key | Read first match or check existence |
+| entries / len / is_empty | Collect ordered entries or inspect count |
+| batch / clear / checkpoint | Publish one atomic native snapshot |
+| prefix / range | Collect matches in original entry order; range is lexical and half-open |
+| for_each | Stream live entries through a callback after validating the file |
+| inspect / statistics | Report format, integrity, distinct keys, entries, record count, physical/valid/snapshot/journal/torn-tail bytes and live payload |
+| recover_tail | Truncate only a recoverable incomplete suffix after verification |
+| backup / restore | Logical point-in-time native snapshot, new destination only |
+| put_bytes / get_bytes | Explicit reversible binary encoding |
+
+The new API preserves exact UTF-8 whitespace and uses case-sensitive keys, unlike the legacy active-key/value setters which trim. Duplicate legacy keys retain first-update/delete-all semantics.
+
+Streaming builds an index of keys and value offsets, verifies the full file, and visits values one at a time under a shared lock. It does not materialize all values at once. Ordinary reads rebuild the index and verify the file each time: this is a bounded-memory inspection/access API, not the same as the cached O(1) lookups in Instance. Batch, backup, and checkpoint paths may load the full live dataset, bounded by configured logical limits. No callbacks should reenter the same database while holding a lease; locks may time out or deadlock in blocking mode.
+
+Binary values use the explicit string prefix `injekt:hex:v1:` followed by lowercase hex. This represents all byte sequences including empty and non-UTF-8 data, but doubles the payload size plus the prefix. The existing string format is unchanged. Text APIs see the encoded string; get_bytes interprets only this canonical encoding. A text value that happens to match the encoding is indistinguishable from binary when explicitly decoded; use binary-designated keys as an application convention. Native typed binary storage is not implemented.
+
+## Integrity and error contracts
+
+`Error` provides typed permission, limit, timeout, missing/existing destination, binary encoding, corruption offset/reason and I/O errors. The I/O variant carries operation, path and original std::io::Error. Storage serialization errors wrap TErrors. Malformed data that exceeds a configured limit may return a Limit error before checksum verification. Integrity reports distinguish clean files from recoverable torn tails; complete corruption returns an error, never silent repair.
+
+The same filesystem and locking constraints as Instance apply. The database directory must be trusted. Do not replace lock files, use hard-link aliases, or bypass the protocol. A sync or publication error can have an uncertain commit outcome (especially after rename/link succeeds but directory sync fails); reopen and verify before retrying. No cross-database transactions, hardware failure guarantees or automatic corruption salvage are provided.
+
+## Validation
+
+```sh
+cargo test --release --test database_api
+cargo test --locked --release
+```
+
+The new layer is unreleased until a new crate version is published. Tests are local Windows verification; cross-platform CI remains separate.

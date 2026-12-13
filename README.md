@@ -372,6 +372,18 @@ speed or cross-platform guarantees.
 
 ---
 
+## Configurable database API (unreleased)
+
+The new database module introduces read-only access, configurable lock timeouts,
+resource limits, structured errors, streaming live-entry iteration, batch edits,
+integrity statistics, native backup/restore, prefix and lexical range queries,
+and reversible binary-value encoding. It preserves the existing Instance API
+and file format. The new API is available from the main branch and is not yet
+part of the published 0.9.0 crate.
+
+See [DATABASE.md](DATABASE.md) for examples, configuration, defaults, semantics
+and important memory, locking and binary-encoding limitations.
+
 ## Testing
 
 The regression suite is organized by public API, storage integrity, randomized
