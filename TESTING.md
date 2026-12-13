@@ -7,6 +7,7 @@ All tests use isolated temporary files or in-memory byte buffers. No real databa
 | File | Responsibility |
 | --- | --- |
 | tests/database.rs | Original persistence, journal compatibility, recovery, cross-process concurrency, crash/kill and transaction regressions |
+| tests/windows_publication.rs | Real Windows sharing-denial reproduction, recovery after handle release, persistent failure, unchanged old snapshot and temp-file cleanup |
 | tests/database_api.rs | Configurable database API, streaming scan, atomic batches, cross-API compatibility, read-only enforcement, limits, backup/restore, binary round trips and corruption boundaries |
 | tests/optimizations.rs | Hash index consistency, incremental replay, staged conflicts, checksum verification |
 | tests/model.rs | Eight reproducible mixed-operation sequences against an independent ordered-vector model (1,760 operations), with three independent database instances, cached lookup checks and cold reopens; opt-in extended model stress |

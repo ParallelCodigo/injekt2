@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ---
 ## [Unreleased]
 
+### Fixed
+
+- Retry transient Windows atomic snapshot replacement failures (OS errors 5, 32 and 33) with bounded exponential backoff for up to two seconds, while retaining write-through replacement and the exclusive database lock.
+- Added four real Windows file-sharing regression tests for Instance checkpoints and Database batches, verifying temporary denial recovery, bounded persistent failure, original data preservation, retained staged edits, temporary-file cleanup and structured OS error reporting.
+- Reproduced the previous TempReplace failure with a deliberately held non-cooperating read handle. The exact cause of the earlier intermittent failure was not captured.
+
+
 ### Added
 
 - Added the opt-in database module with a builder, read-only data access, configurable checkpoint behavior and lock acquisition timeouts, resource limits and contextual structured errors.

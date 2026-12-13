@@ -85,31 +85,61 @@ pub(crate) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
 }
 
 #[cfg(windows)]
+fn retryable_publication_error(error: &io::Error) -> bool {
+    // MoveFileExW may report access denied even for temporary sharing
+    // conflicts. Permanent permission failures are still returned after
+    // the same bounded retry budget.
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(windows)]
 pub(crate) fn publish(temp: &Path, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
 
     const REPLACE_EXISTING: u32 = 0x1;
     const WRITE_THROUGH: u32 = 0x8;
+    const RETRY_BUDGET: Duration = Duration::from_secs(2);
+    const MAX_DELAY: Duration = Duration::from_millis(50);
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(old_name: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
 
-    let temp: Vec<_> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-    let path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Both pointers refer to NUL-terminated UTF-16 for the duration of the call;
-    // the temp file is on the same filesystem and is already flushed.
-    let moved = unsafe {
-        MoveFileExW(
-            temp.as_ptr(),
-            path.as_ptr(),
-            REPLACE_EXISTING | WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+    let temp = wide_path(temp)?;
+    let path = wide_path(path)?;
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(2);
+    loop {
+        // Both pointers refer to stable, NUL-terminated UTF-16 strings.
+        // The caller holds the database lock and the synced temporary
+        // snapshot is closed. Never unlink the destination or copy bytes
+        // into it as a fallback.
+        let moved = unsafe {
+            MoveFileExW(
+                temp.as_ptr(),
+                path.as_ptr(),
+                REPLACE_EXISTING | WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let remaining = RETRY_BUDGET.saturating_sub(started.elapsed());
+        if !retryable_publication_error(&error) || remaining.is_zero() {
+            return Err(error);
+        }
+        std::thread::sleep(delay.min(remaining));
+        delay = (delay * 2).min(MAX_DELAY);
     }
 }
 

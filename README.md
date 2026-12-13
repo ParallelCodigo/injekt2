@@ -384,6 +384,21 @@ part of the published 0.9.0 crate.
 See [DATABASE.md](DATABASE.md) for examples, configuration, defaults, semantics
 and important memory, locking and binary-encoding limitations.
 
+### Windows snapshot publication (unreleased fix)
+
+Windows can temporarily deny atomic replacement when another program holds
+the source or destination open. Injekt retries MoveFileExW on OS errors
+5 (access denied), 32 (sharing violation) and 33 (lock violation), with
+exponential backoff and a two-second retry budget. The exclusive database
+lock remains held, and the already synced temporary snapshot is reused.
+The replacement still uses the original write-through rename; there is
+no delete-first or in-place-copy fallback. A persistent denial returns
+an error rather than overriding another application's sharing restrictions.
+The retry budget is separate from lock acquisition timeouts, and does not
+bound individual OS calls or thread scheduling delays. The Database API
+preserves the final OS error; Instance retains its existing TempReplace
+error for compatibility. Unix publication is unchanged.
+
 ## Testing
 
 The regression suite is organized by public API, storage integrity, randomized
