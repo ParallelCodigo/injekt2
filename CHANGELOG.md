@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [Unreleased]
+
+### Testing
+
+- Added independent wire-format and CRC fixtures, exhaustive single-bit corruption and torn-frame tests for representative fixtures, deterministic parser fuzzing, and serializer fault injection.
+- Added randomized reference-model verification, concurrent writer and reader tests, panic rollback, and public API contract tests.
+- Added an opt-in extended stress suite, a testing guide, and Windows/Linux/macOS CI for stable Rust and the declared minimum version.
+- No production behavior or file-format changes.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added — Injekt ecosystem

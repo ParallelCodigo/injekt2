@@ -632,3 +632,7 @@ fn benchmark_snapshot_serialization() {
     }
     fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod storage_tests;

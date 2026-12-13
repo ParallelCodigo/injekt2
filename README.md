@@ -372,6 +372,19 @@ speed or cross-platform guarantees.
 
 ---
 
+## Testing
+
+The regression suite is organized by public API, storage integrity, randomized
+reference-model checks, concurrency, compatibility and performance. See
+[TESTING.md](TESTING.md) for the complete test matrix, reproducible stress and
+benchmark commands, and coverage limitations.
+
+    cargo test --locked
+    cargo test --locked --release
+
+CI runs debug and release tests on Windows, Linux and macOS using stable Rust
+and Rust 1.89.0. Benchmarks and extended stress are opt-in.
+
 ## License
 
 MIT
