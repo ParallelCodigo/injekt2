@@ -35,10 +35,10 @@ injekt2 = "1.0.0"
 
 ### Install and launch
 
-The published companion application, **v0.2.0**, uses Injekt2 0.8.0 and is available on [crates.io](https://crates.io/crates/injekt-admin):
+The published GPUI companion application, **v0.3.0**, uses Injekt2 1.0.0 and is available on [crates.io](https://crates.io/crates/injekt-admin):
 
 ```sh
-cargo install injekt-admin --version 0.2.0 --locked
+cargo install injekt-admin --version 0.3.0 --locked
 injekt-admin
 ```
 
@@ -55,7 +55,7 @@ The desktop application has been built and tested locally.
 
 The GUI is optional and distributed separately; adding `injekt2` to a Rust project does not pull in GUI dependencies. Injekt Admin uses the existing Injekt2 API and storage format. It does not provide SQL, relational schemas, remote database servers, or cross-database transactions. Detailed journal diagnostics and memory profiling remain limited.
 
-A **GPUI-based v0.3.0** migration has been built and launched locally, with nine automated regression tests passing. Full GUI interaction verification and public publication of that migration are still pending; the installation command above targets the published v0.2.0 release.
+The GPUI v0.3.0 release adds read-only sessions, configurable engine settings, native integrity reports and tail recovery, streaming queries, atomic batches, binary tools and native backup/restore. Fourteen automated tests and a local startup check passed. See the [GUI release](https://github.com/ParallelCodigo/injekt-admin/releases/tag/v0.3.0) for details and limitations.
 
 [GUI source repository](https://github.com/ParallelCodigo/injekt-admin) · [GUI crate](https://crates.io/crates/injekt-admin)
 
