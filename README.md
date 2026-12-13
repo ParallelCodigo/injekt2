@@ -29,6 +29,38 @@ injekt2 = "0.8.0"
 
 ---
 
+## Injekt Admin — Desktop GUI
+
+[Injekt Admin](https://github.com/ParallelCodigo/injekt-admin) is a standalone, native Rust desktop administration tool for Injekt2. Its pgAdmin-inspired interface is designed specifically for embedded `.dat` key-value databases, rather than relational databases.
+
+### Install and launch
+
+The published companion application, **v0.2.0**, uses Injekt2 0.8.0 and is available on [crates.io](https://crates.io/crates/injekt-admin):
+
+```sh
+cargo install injekt-admin --version 0.2.0 --locked
+injekt-admin
+```
+
+The desktop application has been built and tested on Windows. Other platforms have not yet been verified.
+
+### Desktop tools
+
+- Open and create local databases, inspect properties and dashboard statistics, and search, insert, update or delete key-value pairs.
+- Visualize database-to-key membership and value sizes; monitor external database changes and session activity.
+- Create logical backups, restore into a new database, compare snapshots, and import or export DAT, JSON, CSV and TXT (JSON Lines).
+- Stage native Injekt commands and bulk edits, commit them atomically, and undo or redo transaction-editor commits with conflict detection.
+- Manage checkpoints, run engine-backed integrity checks, estimate storage overhead, and benchmark database operations using isolated test data.
+- Build **Data Collections** (`Blob<'a>`) from ordered borrowed slices, organize them into **Collection Groups** (`BlobCollection`), inspect dependencies, generate equivalent Rust source, and save collection definitions in workspaces.
+
+The GUI is optional and distributed separately; adding `injekt2` to a Rust project does not pull in GUI dependencies. Injekt Admin uses the existing Injekt2 API and storage format. It does not provide SQL, relational schemas, remote database servers, or cross-database transactions. Detailed journal diagnostics and memory profiling remain limited.
+
+A **GPUI-based v0.3.0** migration has been built and launched locally, with nine automated regression tests passing. Full GUI interaction verification and public publication of that migration are still pending; the installation command above targets the published v0.2.0 release.
+
+[GUI source repository](https://github.com/ParallelCodigo/injekt-admin) · [GUI crate](https://crates.io/crates/injekt-admin)
+
+---
+
 ## Quick Start
 
 ```rust
