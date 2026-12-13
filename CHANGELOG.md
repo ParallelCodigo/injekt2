@@ -19,7 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added GUI installation instructions, feature overview, project links, and limitations to the library README.
 - Recorded the GPUI v0.3.0 migration as locally built and regression-tested, but not yet publicly released.
 
-These are companion-application and documentation changes; the Injekt2 library API, crate version and database format are unchanged.
+The companion application is released separately. The library optimizations below are unreleased.
+
+### Performance
+
+- Added a first-key hash index for cached lookups and updates, retaining ordered duplicate-key behavior.
+- Added incremental native-journal refresh when a validated cached generation grows; validates the new tail before applying changes and falls back to full reload on generation changes or shrinking files.
+- Added bounded parallel snapshot serialization and CRC-32 concatenation; retains the existing streaming fallback, file format and durability protocol.
+
+### Library API
+
+- Added Instance::get_cached_value for expected constant-time cached lookup and Instance::verify_and_refresh for full integrity validation without discarding staged edits.
+- No new dependencies, removed public APIs or database format changes.
+
 
 ## [1.3.5]
 ### Functionality 

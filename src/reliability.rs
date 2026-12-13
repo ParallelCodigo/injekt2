@@ -60,7 +60,7 @@ pub(crate) fn lock(path: &Path, exclusive: bool) -> io::Result<File> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub(crate) len: u64,
-    pub(crate) header: [u8; 32],
+    pub(crate) header: [u8; 48],
     modified: Option<std::time::SystemTime>,
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
         Err(err) => return Err(err),
     };
     let metadata = file.metadata()?;
-    let mut header = [0; 32];
+    let mut header = [0; 48];
     let count = metadata.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])?;
     // A new native snapshot always has a new generation in this prefix;

@@ -436,8 +436,7 @@ pub mod shard {
         /// ```
         pub fn kv_to_contents(&mut self) {
             self.file
-                .content
-                .push((self.key.clone(), self.value.clone()));
+                .append_contents(self.key.clone(), self.value.clone());
             self.snapshot_pending = true;
         }
 
@@ -549,7 +548,7 @@ pub mod shard {
         /// assert_eq!(db.get_file_content().len(), 1);
         /// ```
         pub fn set_file_content(&mut self, content: Vec<(String, String)>) {
-            self.file.content = content;
+            self.file.set_contents(content);
             self.snapshot_pending = true;
         }
 
@@ -581,6 +580,25 @@ pub mod shard {
             Ok(file_name.display().to_string())
         }
 
+        /// Return the first cached value matching a key in expected constant time.
+        /// Does not refresh from disk; call read_data first when needed.
+        pub fn get_cached_value(&self, key: &str) -> Option<&str> {
+            self.file
+                .find_index(key)
+                .map(|i| self.file.content[i].1.as_str())
+        }
+        /// Revalidate the entire on-disk database, including already cached bytes.
+        /// Pending staged edits are never silently discarded.
+        pub fn verify_and_refresh(&mut self) -> Result<(), TErrors> {
+            let _lock = self.file.lock(false)?;
+            if self.snapshot_pending {
+                return Err(TErrors::SnapshotConflict);
+            }
+            let stamp = self.file.current_stamp()?;
+            self.file.reload(stamp)?;
+            self.content_stale = false;
+            Ok(())
+        }
         /// Returns a slice of the in-memory content from the underlying [`KnownFile`].
         ///
         /// Each element is a `(key, value)` tuple. The slice reflects the last state loaded
@@ -612,13 +630,8 @@ pub mod shard {
             self.snapshot_pending = true;
         }
 
-        fn search_pair_by_key(&self, key: &String) -> bool {
-            for (inner_key, _) in self.get_file_content() {
-                if inner_key == key {
-                    return true;
-                }
-            }
-            return false;
+        fn search_pair_by_key(&self, key: &str) -> bool {
+            self.file.find_index(key).is_some()
         }
 
         /// Removes all matching pairs from memory, or returns `PairNotFound`.
@@ -666,7 +679,7 @@ pub mod shard {
         pub fn file_blank(&mut self) -> Result<(), TErrors> {
             let _lock = self.file.lock(true)?;
             self.file.blank()?;
-            self.file.content.clear();
+            self.file.truncate_contents();
             self.file.stamp = None;
             self.content_stale = true;
             self.snapshot_pending = false;
@@ -849,6 +862,8 @@ pub mod shard {
         /// Reads the database file from disk and updates the in-memory content.
         ///
         /// Refreshes the cached view when another cooperating instance commits.
+        /// Replays only new native journal frames when the generation is unchanged.
+        /// Use verify_and_refresh for a complete checksum scan of cached disk bytes.
         /// If staged memory edits would hide a newer disk version, returns
         /// [`TErrors::SnapshotConflict`] without discarding those edits.
         ///
@@ -887,7 +902,9 @@ pub mod shard {
                 return Ok(());
             }
             if self.content_stale || stamp != self.file.stamp {
-                self.file.reload(stamp)?;
+                if self.content_stale || !self.file.try_replay_tail(stamp)? {
+                    self.file.reload(stamp)?;
+                }
                 self.content_stale = false;
             }
             Ok(())
@@ -913,7 +930,7 @@ pub mod shard {
         /// All keys are pre-trimmed on entry via the setter methods, so a direct
         /// equality comparison is sufficient.
         fn search_vec(&self) -> bool {
-            self.file.content.iter().any(|(x, _)| x == &self.key)
+            self.file.find_index(&self.key).is_some()
         }
 
         /// Deletes the key-value pair identified by the active key from the database.
@@ -945,7 +962,10 @@ pub mod shard {
         pub fn delete_pair(&mut self) -> Result<(), TErrors> {
             let _lock = self.file.lock(true)?;
             self.refresh_locked()?;
-            let previous = self.file.content.iter().find(|(key, _)| key == &self.key);
+            let previous = self
+                .file
+                .find_index(&self.key)
+                .map(|i| &self.file.content[i]);
             let logged_value = self.log.then(|| match previous {
                 Some((_, value)) => value.clone(),
                 None if self.file.content.is_empty() => "DB is empty".into(),
@@ -1038,8 +1058,9 @@ pub mod shard {
             let _lock = self.file.lock(true)?;
             self.refresh_locked()?;
             let mut next = KnownFile::new(self.file.get_path());
-            next.content = self.file.content.clone();
+            next.set_contents(self.file.content.clone());
             let value = edit(&mut next.content)?;
+            next.reindex();
             next.create_file()?;
             self.file = next;
             self.snapshot_pending = false;
@@ -1088,6 +1109,7 @@ pub mod file_manip {
     pub struct KnownFile {
         pub(crate) path: String,
         pub(crate) content: Vec<(String, String)>,
+        index: std::collections::HashMap<String, usize>,
         disk_len: u64,
         valid_len: u64,
         base_len: u64,
@@ -1095,11 +1117,73 @@ pub mod file_manip {
     }
 
     impl KnownFile {
+        pub(crate) fn reindex(&mut self) {
+            self.index.clear();
+            self.index.reserve(self.content.len());
+            for (i, (key, _)) in self.content.iter().enumerate() {
+                if !self.index.contains_key(key) {
+                    self.index.insert(key.clone(), i);
+                }
+            }
+        }
+        pub(crate) fn find_index(&self, key: &str) -> Option<usize> {
+            self.index.get(key).copied()
+        }
+        fn apply_indexed(&mut self, change: Change<'_>) {
+            match change {
+                Change::Insert(k, v) => self.append_contents(k.into(), v.into()),
+                Change::Upsert(k, v) => {
+                    if let Some(i) = self.find_index(k) {
+                        self.content[i].1 = v.into();
+                    } else {
+                        self.append_contents(k.into(), v.into());
+                    }
+                }
+                Change::Delete(k) => self.remove_contents(k),
+            }
+        }
+        pub(crate) fn try_replay_tail(&mut self, stamp: Option<Stamp>) -> Result<bool, TErrors> {
+            let (Some(old), Some(new)) = (self.stamp, stamp) else {
+                return Ok(false);
+            };
+            // Native generation is immutable under the cooperating writer protocol.
+            // Shrinks, same-length edits, legacy data and replaced snapshots reload.
+            if old.header != new.header
+                || old.header[..4] != storage::SNAPSHOT.to_le_bytes()
+                || self.base_len < storage::SNAPSHOT_HEADER as u64
+                || self.valid_len < self.base_len
+                || self.disk_len != old.len
+                || new.len <= old.len
+                || self.valid_len > old.len
+            {
+                return Ok(false);
+            }
+            use std::io::Read;
+            let mut f = File::open(&self.path).map_err(|_| TErrors::ReadBytesError)?;
+            f.seek(SeekFrom::Start(self.valid_len))
+                .map_err(|_| TErrors::ReadBytesError)?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes)
+                .map_err(|_| TErrors::ReadBytesError)?;
+            if bytes.len() as u64 != new.len - self.valid_len {
+                return Err(TErrors::SnapshotConflict);
+            }
+            // Validate the entire new tail before mutating the live cache.
+            let (changes, consumed) = storage::parse_journal_tail(&bytes)?;
+            for change in changes {
+                self.apply_indexed(change);
+            }
+            self.valid_len += consumed;
+            self.disk_len = new.len;
+            self.stamp = Some(new);
+            Ok(true)
+        }
         /// Creates an empty, in-memory handle for `path` without opening a file.
         pub fn new(path: impl Into<String>) -> Self {
             Self {
                 path: path.into(),
                 content: Vec::new(),
+                index: Default::default(),
                 disk_len: 0,
                 valid_len: 0,
                 base_len: 0,
@@ -1153,7 +1237,7 @@ pub mod file_manip {
             if stamp.is_some() {
                 self.read_file()?;
             } else {
-                self.content.clear();
+                self.truncate_contents();
                 self.disk_len = 0;
                 self.valid_len = 0;
                 self.base_len = 0;
@@ -1194,6 +1278,7 @@ pub mod file_manip {
         /// ```
         pub fn truncate_contents(&mut self) {
             self.content.clear();
+            self.index.clear();
         }
 
         /// Writes and syncs the in-memory snapshot to a temporary sibling file.
@@ -1217,7 +1302,7 @@ pub mod file_manip {
                 .open(temp)
                 .map_err(|_| TErrors::TempCreate)?;
             let mut writer = BufWriter::new(temp_file);
-            storage::write_snapshot(&mut writer, &self.content, legacy)?;
+            storage::write_snapshot_bounded(&mut writer, &self.content, legacy)?;
             writer.flush().map_err(|_| TErrors::FlushError)?;
             writer
                 .get_ref()
@@ -1285,8 +1370,8 @@ pub mod file_manip {
         ) -> Result<(), TErrors> {
             if snapshot || self.base_len == 0 {
                 let mut updated = Self::new(&self.path);
-                updated.content = self.content.clone();
-                change.apply(&mut updated.content);
+                updated.set_contents(self.content.clone());
+                updated.apply_indexed(change);
                 updated.create_file()?;
                 *self = updated;
             } else {
@@ -1294,7 +1379,7 @@ pub mod file_manip {
                     self.create_file()?;
                 }
                 self.append_change(&change)?;
-                change.apply(&mut self.content);
+                self.apply_indexed(change);
                 self.stamp = self.current_stamp().ok().flatten();
             }
             Ok(())
@@ -1361,7 +1446,7 @@ pub mod file_manip {
         pub(crate) fn read_file(&mut self) -> Result<(), TErrors> {
             let bytes = std::fs::read(&self.path).map_err(|_| TErrors::ReadBytesError)?;
             let (content, valid_len, base_len) = storage::replay(&bytes)?;
-            self.content = content;
+            self.set_contents(content);
             self.disk_len = bytes.len() as u64;
             self.valid_len = valid_len;
             self.base_len = base_len;
@@ -1383,7 +1468,7 @@ pub mod file_manip {
         }
 
         pub fn get_path_path(&self) -> &Path {
-            &std::path::Path::new(self.get_path())
+            std::path::Path::new(self.get_path())
         }
 
         /// Replaces the stored file path.
@@ -1431,6 +1516,7 @@ pub mod file_manip {
         /// ```
         pub fn set_contents(&mut self, content: Vec<(String, String)>) {
             self.content = content;
+            self.reindex();
         }
 
         /// Appends a single key-value pair to the in-memory content.
@@ -1449,11 +1535,14 @@ pub mod file_manip {
         /// assert_eq!(kf.get_contents().len(), 1);
         /// ```
         pub fn append_contents(&mut self, key: String, value: String) {
+            self.index.entry(key.clone()).or_insert(self.content.len());
             self.content.push((key, value));
         }
 
         pub fn extend_contents(&mut self, content: &[(String, String)]) {
-            self.content.extend_from_slice(content);
+            for (k, v) in content {
+                self.append_contents(k.clone(), v.clone());
+            }
         }
 
         /// Removes all entries whose key matches `key` from the in-memory content.
@@ -1475,7 +1564,10 @@ pub mod file_manip {
         /// assert_eq!(kf.get_contents()[0].0, "keep");
         /// ```
         pub fn remove_contents(&mut self, key: &str) {
-            self.content.retain(|(x, _)| x != key);
+            if self.index.contains_key(key) {
+                self.content.retain(|(x, _)| x != key);
+                self.reindex();
+            }
         }
 
         /// Updates the value of an existing key in-place, preserving its position
@@ -1501,7 +1593,7 @@ pub mod file_manip {
         /// assert_eq!(kf.get_contents()[0].1, "99");
         /// ```
         pub fn update_by_key(&mut self, key: String, new_value: String) -> Result<(), TErrors> {
-            let Some(key_index) = self.content.iter().position(|(x, _)| *x == key) else {
+            let Some(key_index) = self.find_index(&key) else {
                 return Err(TErrors::IndexError);
             };
 

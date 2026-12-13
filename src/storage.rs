@@ -46,20 +46,6 @@ impl Change<'_> {
         bytes.extend_from_slice(&checksum(&payload).to_le_bytes());
         Ok(bytes)
     }
-
-    pub(crate) fn apply(&self, pairs: &mut Vec<(String, String)>) {
-        match self {
-            Self::Insert(key, value) => pairs.push(((*key).into(), (*value).into())),
-            Self::Upsert(key, value) => {
-                if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k.as_str() == *key) {
-                    *existing = (*value).into();
-                } else {
-                    pairs.push(((*key).into(), (*value).into()));
-                }
-            }
-            Self::Delete(key) => pairs.retain(|(k, _)| k.as_str() != *key),
-        }
-    }
 }
 
 fn field_len(field: &str) -> Result<[u8; 4], TErrors> {
@@ -365,4 +351,284 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<(Pairs, u64, u64), TErrors> {
         valid as u64,
         base_len as u64,
     ))
+}
+
+/// Parse only checksummed native append frames, validating the whole supplied
+/// tail before the caller applies any of them. A torn final frame is ignored.
+pub(crate) fn parse_journal_tail(bytes: &[u8]) -> Result<(Vec<Change<'_>>, u64), TErrors> {
+    let mut input = bytes;
+    let mut valid = 0;
+    let mut changes = Vec::new();
+    while !input.is_empty() {
+        let prefix = FRAME.to_le_bytes();
+        let seen = input.len().min(4);
+        if input[..seen] != prefix[..seen] {
+            return Err(TErrors::CorruptData);
+        }
+        let Some(change) = next_change(&mut input)? else {
+            break;
+        };
+        changes.push(change);
+        valid = bytes.len() - input.len();
+    }
+    Ok((changes, valid as u64))
+}
+
+// The polynomial operator for zlib-compatible CRC-32 concatenation.
+fn gf_times(matrix: &[u32; 32], mut v: u32) -> u32 {
+    let mut sum = 0;
+    let mut i = 0;
+    while v != 0 {
+        if v & 1 != 0 {
+            sum ^= matrix[i];
+        }
+        v >>= 1;
+        i += 1;
+    }
+    sum
+}
+fn gf_square(m: &[u32; 32]) -> [u32; 32] {
+    std::array::from_fn(|i| gf_times(m, m[i]))
+}
+fn combine_crc(mut left: u32, right: u32, mut len: u64) -> u32 {
+    if len == 0 {
+        return left;
+    }
+    let mut odd = [0; 32];
+    odd[0] = 0xEDB88320;
+    for (i, x) in odd.iter_mut().enumerate().skip(1) {
+        *x = 1 << (i - 1);
+    }
+    let mut even = gf_square(&odd);
+    odd = gf_square(&even);
+    loop {
+        even = gf_square(&odd);
+        if len & 1 != 0 {
+            left = gf_times(&even, left);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+        odd = gf_square(&even);
+        if len & 1 != 0 {
+            left = gf_times(&odd, left);
+        }
+        len >>= 1;
+        if len == 0 {
+            break;
+        }
+    }
+    left ^ right
+}
+const CHUNK_LIMIT: usize = 4 * 1024 * 1024;
+const PARALLEL_THRESHOLD: usize = 16 * 1024 * 1024;
+fn encode_chunk(
+    pairs: &[(String, String)],
+    size: usize,
+    legacy: bool,
+) -> Result<(Vec<u8>, u32), TErrors> {
+    let mut bytes = Vec::with_capacity(size);
+    for (k, v) in pairs {
+        put_field(&mut bytes, k)?;
+        put_field(&mut bytes, v)?;
+    }
+    let crc = if legacy { 0 } else { checksum(&bytes) };
+    Ok((bytes, crc))
+}
+/// Ordered serialization in waves of up to four workers, each with at most
+/// 4 MiB of encoded data. Oversized records use the streaming fallback.
+pub(crate) fn write_snapshot_bounded(
+    writer: &mut (impl Write + Seek),
+    pairs: &[(String, String)],
+    legacy: bool,
+) -> Result<(), TErrors> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(4);
+    if workers < 2 {
+        return write_snapshot(writer, pairs, legacy);
+    }
+    let mut total = 0usize;
+    for (k, v) in pairs {
+        let _ = field_len(k)?;
+        let _ = field_len(v)?;
+        let size = 8usize
+            .checked_add(k.len())
+            .and_then(|n| n.checked_add(v.len()))
+            .ok_or(TErrors::WriteBytesError)?;
+        if size > CHUNK_LIMIT {
+            return write_snapshot(writer, pairs, legacy);
+        }
+        total = total.checked_add(size).ok_or(TErrors::WriteBytesError)?;
+    }
+    if total < PARALLEL_THRESHOLD {
+        return write_snapshot(writer, pairs, legacy);
+    }
+    write_parallel(writer, pairs, legacy, workers, total)
+}
+fn write_parallel(
+    writer: &mut (impl Write + Seek),
+    pairs: &[(String, String)],
+    legacy: bool,
+    workers: usize,
+    total: usize,
+) -> Result<(), TErrors> {
+    if !legacy {
+        writer
+            .write_all(&[0; SNAPSHOT_HEADER])
+            .map_err(|_| TErrors::WriteBytesError)?;
+    }
+    let mut pos = 0;
+    let mut crc = 0;
+    while pos < pairs.len() {
+        let mut chunks = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            if pos == pairs.len() {
+                break;
+            }
+            let start = pos;
+            let mut size = 0;
+            while pos < pairs.len() {
+                let (k, v) = &pairs[pos];
+                let n = 8 + k.len() + v.len();
+                if size + n > CHUNK_LIMIT {
+                    break;
+                }
+                size += n;
+                pos += 1;
+            }
+            if pos == start {
+                return Err(TErrors::WriteBytesError);
+            }
+            chunks.push((&pairs[start..pos], size));
+        }
+        std::thread::scope(|scope| -> Result<(), TErrors> {
+            let tasks: Vec<_> = chunks
+                .into_iter()
+                .map(|(rows, size)| scope.spawn(move || encode_chunk(rows, size, legacy)))
+                .collect();
+            for task in tasks {
+                let (bytes, part_crc) = task.join().map_err(|_| TErrors::WriteBytesError)??;
+                writer
+                    .write_all(&bytes)
+                    .map_err(|_| TErrors::WriteBytesError)?;
+                if !legacy {
+                    crc = combine_crc(crc, part_crc, bytes.len() as u64);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if !legacy {
+        use std::hash::{BuildHasher, RandomState};
+        let random = RandomState::new();
+        let size = total as u64;
+        let mut header = Vec::with_capacity(SNAPSHOT_HEADER);
+        header.extend_from_slice(&SNAPSHOT.to_le_bytes());
+        header.extend_from_slice(&SNAPSHOT_MAGIC);
+        header.extend_from_slice(&random.hash_one(0u8).to_le_bytes());
+        header.extend_from_slice(&random.hash_one(1u8).to_le_bytes());
+        header.extend_from_slice(&size.to_le_bytes());
+        header.extend_from_slice(&(!size).to_le_bytes());
+        header.extend_from_slice(&crc.to_le_bytes());
+        header.extend_from_slice(&checksum(&header).to_le_bytes());
+        writer
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| writer.write_all(&header))
+            .map_err(|_| TErrors::WriteBytesError)?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod optimization_tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn crc_combine_matches_stream() {
+        for a in [b"".as_slice(), b"abc", b"longer input"] {
+            for b in [b"".as_slice(), b"def", b"another segment"] {
+                assert_eq!(
+                    combine_crc(checksum(a), checksum(b), b.len() as u64),
+                    checksum(&[a, b].concat())
+                );
+            }
+        }
+    }
+    #[test]
+    fn parallel_snapshot_exact_payload() {
+        let pairs: Vec<_> = (0..40)
+            .map(|i| (format!("key{i}"), "é".repeat(130000)))
+            .collect();
+        let total: usize = pairs.iter().map(|(k, v)| 8 + k.len() + v.len()).sum();
+        for legacy in [false, true] {
+            let mut a = Cursor::new(Vec::new());
+            let mut b = Cursor::new(Vec::new());
+            write_snapshot(&mut a, &pairs, legacy).unwrap();
+            write_parallel(&mut b, &pairs, legacy, 4, total).unwrap();
+            let (a, b) = (a.into_inner(), b.into_inner());
+            let offset = if legacy { 0 } else { SNAPSHOT_HEADER };
+            assert_eq!(&a[offset..], &b[offset..]);
+            assert_eq!(replay(&b).unwrap().0, pairs);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn benchmark_snapshot_serialization() {
+    use std::{
+        fs,
+        io::BufWriter,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    let path = std::env::temp_dir().join(format!(
+        "injekt-serialize-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&path).unwrap();
+    for n in [16000usize, 64000] {
+        let pairs: Vec<_> = (0..n)
+            .map(|i| (format!("key{i:08}"), "x".repeat(1024)))
+            .collect();
+        let total: usize = pairs.iter().map(|(k, v)| 8 + k.len() + v.len()).sum();
+        let mut times = [vec![], vec![]];
+        for rep in 0..6 {
+            for mode in [rep % 2, 1 - rep % 2] {
+                let p = path.join(format!("{n}-{rep}-{mode}.dat"));
+                let t = Instant::now();
+                let mut writer = BufWriter::new(fs::File::create_new(&p).unwrap());
+                if mode == 0 {
+                    write_snapshot(&mut writer, &pairs, false).unwrap();
+                } else {
+                    write_snapshot_bounded(&mut writer, &pairs, false).unwrap();
+                }
+                writer.flush().unwrap();
+                writer.get_ref().sync_all().unwrap();
+                drop(writer);
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                let bytes = fs::read(&p).unwrap();
+                assert_eq!(replay(&bytes).unwrap().0, pairs);
+                fs::remove_file(p).unwrap();
+                if rep > 0 {
+                    times[mode].push(ms);
+                }
+            }
+        }
+        for x in &mut times {
+            x.sort_by(f64::total_cmp);
+        }
+        println!(
+            "SNAPSHOT payload={total} workers={} sequential {:.3} ms adaptive {:.3} ms",
+            std::thread::available_parallelism().unwrap(),
+            times[0][2],
+            times[1][2]
+        );
+    }
+    fs::remove_dir_all(path).unwrap();
 }

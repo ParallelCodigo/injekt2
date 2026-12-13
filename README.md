@@ -304,6 +304,52 @@ The first write to an older file upgrades it. Older Injekt versions cannot
 read new native files; use `export_legacy(path)` to make a separate legacy file
 if needed. Keep a backup before upgrading data you cannot regenerate.
 
+## Unreleased storage optimizations
+
+The development branch adds three optimizations without changing the native
+snapshot or journal format or adding dependencies:
+
+- **Hash index:** first-match key lookups and updates use an in-memory hash
+  index while preserving the ordered pair vector and legacy duplicate
+  semantics. Deletes still need to compact the vector and rebuild the index.
+  The index stores one extra owned key per unique key.
+- **Incremental journal replay:** a clean cache with an unchanged native
+  snapshot generation and growing file can validate and apply only new
+  checksummed frames. A changed generation, shrink, stale cache, or legacy
+  format falls back to a full load. This optimization assumes cooperating
+  writers never rewrite previously committed bytes in place.
+- **Bounded parallel snapshot serialization:** large snapshots can encode
+  ordered chunks in up to four workers, each with at most 4 MiB of encoded
+  data (up to 16 MiB total chunk payload). CRC-32 concatenation preserves
+  exactly the same payload checksum as sequential serialization. Small
+  snapshots, oversized individual records and single-core environments
+  retain the streaming path. Atomic publication and sync guarantees are
+  unchanged.
+
+New development-branch APIs:
+
+    db.read_data()?;
+    let value = db.get_cached_value("key"); // expected O(1), no disk I/O
+    db.verify_and_refresh()?; // full checksum validation, refuses staged edits
+
+Incremental refresh does not re-check previously validated bytes for latent corruption. Use verify_and_refresh when a full integrity scan is required. The currently published crate remains 0.8.0.
+
+### Reproduce the performance checks
+
+Run optimized benchmarks on temporary databases:
+
+    cargo test --release --test perf -- --ignored --nocapture
+    cargo test --release --lib benchmark_snapshot_serialization -- --ignored --nocapture
+
+On one Windows machine (8 available logical CPUs), medians for 100,000 cached
+keys were 2303.069 ms linear vs. 0.979 ms indexed for 10,000 queries, and
+76.213 ms full verification vs. 0.342 ms incremental refresh after one append.
+For a 66,752,000-byte snapshot payload, sequential serialization and sync
+took 291.891 ms vs. 116.790 ms for bounded parallel serialization and sync.
+A 16,688,000-byte payload stayed on the streaming path (65.990 vs. 66.175 ms).
+These microbenchmarks compare alternative paths, not overall application
+speed or cross-platform guarantees.
+
 ## Reliability and limits
 
 - Single-key operations execute under a database lock and sync before returning
@@ -318,7 +364,7 @@ if needed. Keep a backup before upgrading data you cannot regenerate.
   attempts an automatic checkpoint when journal bytes reach the larger of
   the snapshot size or 1 MiB. `write_all()` forces a checkpoint and reports
   its outcome. The sync cost is the durability tradeoff for single-key writes.
-- A cold open still reads the entire file; key searches in memory are linear.
+- A cold open still reads the entire file. On the development branch, cached key lookups use a hash index; the published 0.8.0 crate uses linear scans.
   This is an embedded key-value store, not SQLite: no SQL, indexed disk
   lookups, or transactions across multiple databases. Guarantees depend on
   the OS, filesystem, and drive honoring flushes. This is not a substitute
