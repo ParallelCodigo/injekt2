@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+## [1.2.0] - 2026-12-13
+
+### Added
+
+- Added [constructors and methods for all 13 public structs](STRUCTS.md), including eager cache loading, exact-key operations, staged edit recovery and per-action log queries.
+- Added ordered multi-key reads, atomic bulk edits, conditional updates, collision-safe key renaming and prefix deletion for both text and typed snapshots. Typed reads distinguish missing values from type mismatches.
+- Added configuration checks, snapshot size and checkpoint estimates, and indexed and borrowed collection queries. Existing file formats, dependencies and automatic logging behavior are unchanged.
+- Added contract, rollback, corruption and contention tests and an opt-in cached-read logging benchmark.
+
 ## [1.1.0] - 2026-12-13
 
 - Add configured conflict-checked transaction callbacks, create-new snapshots and legacy export through Database.

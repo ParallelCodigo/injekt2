@@ -16,13 +16,19 @@ impl Value {
     }
 }
 pub type TypedRows = Vec<(String, Value)>;
+impl Payload for Value {
+    const ROW_OVERHEAD: u64 = 9;
+    fn byte_len(&self) -> usize {
+        self.parts().1.len()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct TypedDatabase {
     path: PathBuf,
     options: Options,
 }
-const HEADER: usize = 48;
-fn size(rows: &TypedRows, l: &Limits) -> Result<u64> {
+const HEADER: usize = storage::SNAPSHOT_HEADER;
+pub(super) fn size(rows: &[(String, Value)], l: &Limits) -> Result<u64> {
     let n = rows.len() as u64;
     limit("entries", n, l.max_entries)?;
     limit("records", n, l.max_records)?;
@@ -34,15 +40,7 @@ fn size(rows: &TypedRows, l: &Limits) -> Result<u64> {
         keys = add(keys, k.len() as u64)?;
         live = add(live, add(k.len() as u64, b.len() as u64)?)?;
     }
-    limit("index key bytes", keys, l.max_index_key_bytes)?;
-    limit("live bytes", live, l.max_live_bytes)?;
-    let total = add(
-        add(HEADER as u64, live)?,
-        n.checked_mul(9)
-            .ok_or(Error::InvalidConfig("typed size overflow"))?,
-    )?;
-    limit("file bytes", total, l.max_file_bytes)?;
-    Ok(total)
+    l.projected(n, live, keys, Value::ROW_OVERHEAD)
 }
 fn load(path: &Path, l: &Limits) -> Result<TypedRows> {
     let mut f = File::open(path).map_err(|e| ioerr("open typed snapshot", path, e))?;
@@ -231,11 +229,25 @@ impl TypedDatabase {
             .map(|p| p.1))
     }
     pub fn transaction<T>(&self, edit: impl FnOnce(&mut TypedRows) -> Result<T>) -> Result<T> {
+        self.edit_snapshot(|rows| edit(rows).map(Snapshot::Publish))
+    }
+    pub(super) fn edit_snapshot<T>(
+        &self,
+        edit: impl FnOnce(&mut TypedRows) -> Result<Snapshot<T>>,
+    ) -> Result<T> {
         let _g = self.guard(true)?;
         let mut rows = load(&self.path, &self.options.limits)?;
-        let v = edit(&mut rows)?;
-        publish_typed(&self.path, &rows, &self.options.limits, false)?;
-        Ok(v)
+        match edit(&mut rows)? {
+            Snapshot::Keep(value) => Ok(value),
+            Snapshot::Publish(value) => {
+                publish_typed(&self.path, &rows, &self.options.limits, false)?;
+                Ok(value)
+            }
+        }
+    }
+    /// Read the configuration used for this typed handle.
+    pub fn options(&self) -> &Options {
+        &self.options
     }
     pub fn put(&self, key: impl Into<String>, value: Value) -> Result<()> {
         let key = key.into();

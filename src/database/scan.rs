@@ -374,6 +374,34 @@ impl Scan {
     pub(super) fn contains(&self, key: &str) -> bool {
         self.index.keys.contains_key(key)
     }
+    pub(super) fn into_keys(self) -> Vec<String> {
+        self.index
+            .rows
+            .into_iter()
+            .flatten()
+            .map(|row| row.key)
+            .collect()
+    }
+    pub(super) fn values(&mut self) -> Result<Vec<String>> {
+        self.index
+            .rows
+            .iter()
+            .flatten()
+            .map(|row| self.reader.value(row.offset, row.len))
+            .collect()
+    }
+    pub(super) fn get_all(&mut self, key: &str) -> Result<Vec<String>> {
+        let Some(indices) = self.index.keys.get(key) else {
+            return Ok(Vec::new());
+        };
+        indices
+            .iter()
+            .map(|&i| {
+                let row = self.index.rows[i].as_ref().unwrap();
+                self.reader.value(row.offset, row.len)
+            })
+            .collect()
+    }
     pub(super) fn get(&mut self, key: &str) -> Result<Option<String>> {
         let Some(indices) = self.index.keys.get(key) else {
             return Ok(None);

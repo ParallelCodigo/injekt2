@@ -26,10 +26,14 @@
 //! db.delete_pair().unwrap();
 //! ```
 pub mod database;
+mod pairs;
 mod reliability;
 mod storage;
 
 pub mod shard {
+    mod instance;
+    mod logger;
+
     use crate::{
         file_manip::KnownFile,
         storage::{self, Change},
@@ -132,6 +136,7 @@ pub mod shard {
     /// );
     /// assert_eq!(logger.get_added().len(), 1);
     /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum LoggerActions {
         /// Log a read operation.
         Read,
@@ -324,12 +329,7 @@ pub mod shard {
         /// assert_eq!(logger.get_deleted().len(), 1);
         /// ```
         pub fn run_logger(&mut self, logger_action: LoggerActions, val: (String, String)) {
-            match logger_action {
-                LoggerActions::Read => self.add_read(val),
-                LoggerActions::Added => self.add_add(val),
-                LoggerActions::Deleted => self.add_deleted(val),
-                LoggerActions::Updated => self.add_updated(val),
-            }
+            self.bucket_mut(logger_action).push(val);
         }
     }
 
@@ -1081,6 +1081,8 @@ pub mod shard {
 }
 
 pub mod file_manip {
+    mod entries;
+
     use std::fs::File;
     use std::io::BufWriter;
     use std::io::{Seek, SeekFrom, Write};
@@ -1607,6 +1609,9 @@ pub mod file_manip {
 
 /// In-memory files, collections, and borrowed views of their key-value pairs.
 pub mod local {
+    mod blobs;
+    mod files;
+
     use crate::shard::TErrors;
 
     use super::shard::Instance;

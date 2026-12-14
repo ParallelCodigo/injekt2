@@ -1,5 +1,8 @@
 use injekt2::{
-    database::{BatchEdit, Database, Error, Format, Integrity, Limits, Options},
+    database::{
+        BatchEdit, Builder, Database, Error, Format, Integrity, Limits, Options, Statistics,
+        TypedDatabase, Value,
+    },
     shard::Instance,
 };
 use std::{
@@ -502,4 +505,225 @@ fn scanner_checks_every_truncated_frame_and_complete_bit_flip() {
     }
     fs::write(db.path(), all).unwrap();
     assert_eq!(db.get("a").unwrap(), Some("new".into()));
+}
+
+#[test]
+fn configuration_and_snapshot_preflight_match_physical_sizes() {
+    let t = Temp::new();
+    let path = t.path("text.dat");
+    let typed_path = t.path("typed.dat");
+    let limits = Limits {
+        max_key_bytes: 2,
+        max_value_bytes: 4,
+        ..Limits::for_file_bytes(100)
+    };
+    limits.validate().unwrap();
+    assert!(matches!(
+        Limits::for_file_bytes(47).validate(),
+        Err(Error::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        limits.check_pair("éa", "a"),
+        Err(Error::Limit {
+            resource: "key bytes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        limits.check_pair("é", "🍏x"),
+        Err(Error::Limit {
+            resource: "value bytes",
+            ..
+        })
+    ));
+    limits.check_pair("é", "🍏").unwrap();
+    let options = Options::existing().with_limits(limits.clone());
+    assert!(!options.read_only && !options.create_if_missing);
+    options.validate().unwrap();
+    let builder = options.builder(&path);
+    assert_eq!(builder.path(), path);
+    assert_eq!(builder.configuration().limits.max_file_bytes, 100);
+    builder.validate().unwrap();
+    assert!(
+        Builder::new(&path)
+            .checkpoint_threshold(0)
+            .validate()
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 0);
+    assert!(matches!(
+        Database::open_existing(&path),
+        Err(Error::Missing(_))
+    ));
+    assert!(matches!(Statistics::read(&path), Err(Error::Missing(_))));
+    assert!(matches!(
+        Database::open_read_only(&path),
+        Err(Error::Missing(_))
+    ));
+    assert!(!path.exists());
+    let rows = vec![p("é", "🍏"), p("", "")];
+    let text_size = limits.check_rows(&rows).unwrap();
+    assert_eq!(text_size, 48 + 2 * 8 + 6);
+    let db = builder.create_new(&rows).unwrap();
+    assert_eq!(fs::metadata(db.path()).unwrap().len(), text_size);
+    assert!(matches!(
+        Builder::new(&path).create_new(&rows),
+        Err(Error::AlreadyExists(_))
+    ));
+    let typed = vec![
+        ("é".to_owned(), Value::Binary(vec![0, 255])),
+        ("".into(), Value::Text("".into())),
+    ];
+    let typed_size = limits.check_typed_rows(&typed).unwrap();
+    assert_eq!(typed_size, 48 + 2 * 9 + 4);
+    assert!(Builder::new(&typed_path).open_typed().is_err());
+    assert!(!typed_path.exists());
+    let db = options.builder(&typed_path).create_typed(&typed).unwrap();
+    assert_eq!(fs::metadata(db.path()).unwrap().len(), typed_size);
+    assert_eq!(db.options().limits.max_key_bytes, 2);
+    assert_eq!(
+        Options::read_only()
+            .builder(&typed_path)
+            .open_typed()
+            .unwrap()
+            .entries()
+            .unwrap(),
+        typed
+    );
+    assert!(matches!(
+        Options::read_only()
+            .builder(t.path("blocked.dat"))
+            .create_typed(&typed),
+        Err(Error::ReadOnly)
+    ));
+    assert!(matches!(
+        Limits::for_file_bytes(typed_size - 1).check_typed_rows(&typed),
+        Err(Error::Limit {
+            resource: "file bytes",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn indexed_reads_follow_journal_order_and_measure_checkpoint_savings() {
+    let t = Temp::new();
+    let path = t.path("indexed.dat");
+    let db = Builder::new(&path)
+        .create_new(&[p("k", "one"), p("remove", "later"), p("k", "two")])
+        .unwrap();
+    db.put("k", "new").unwrap();
+    db.remove("remove").unwrap();
+    db.put("", "empty").unwrap();
+    assert_eq!(db.keys().unwrap(), ["k", "k", ""]);
+    assert_eq!(db.values().unwrap(), ["new", "two", "empty"]);
+    assert_eq!(db.get_all("k").unwrap(), ["new", "two"]);
+    assert!(db.get_all("no").unwrap().is_empty());
+    assert_eq!(
+        db.get_many(["k", "absent", "", "k"]).unwrap(),
+        [
+            Some("new".into()),
+            None,
+            Some("empty".into()),
+            Some("new".into())
+        ]
+    );
+    assert!(db.get_many(std::iter::empty::<&str>()).unwrap().is_empty());
+    let s = Statistics::read(&path).unwrap();
+    assert!(s.is_clean());
+    assert!(!s.has_recoverable_tail());
+    assert_eq!(s.duplicate_count(), 1);
+    assert!(s.reclaimable_bytes() > 0);
+    db.checkpoint().unwrap();
+    let compact = db.inspect().unwrap();
+    assert_eq!(compact.file_bytes, s.checkpoint_bytes());
+    assert_eq!(s.file_bytes - compact.file_bytes, s.reclaimable_bytes());
+    assert_eq!(compact.reclaimable_bytes(), 0);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0xfe, 0xff])
+        .unwrap();
+    let torn = Statistics::read(&path).unwrap();
+    assert!(torn.has_recoverable_tail());
+    assert!(!torn.is_clean());
+    assert_eq!(torn.reclaimable_bytes(), 2);
+    assert_eq!(db.recover_tail().unwrap(), 2);
+}
+
+#[test]
+fn text_bulk_and_conditionals_observe_duplicates_and_skip_noops() {
+    let t = Temp::new();
+    let db = Builder::new(t.path("change.dat"))
+        .create_new(&[p("x", "1"), p("x", "2")])
+        .unwrap();
+    db.insert_many([("x", "ignored"), ("y", "first"), ("y", "ignored")])
+        .unwrap();
+    db.put_many([("z", "3"), ("z", "4"), ("x", "start")])
+        .unwrap();
+    assert_eq!(db.get("y").unwrap().as_deref(), Some("first"));
+    assert_eq!(db.get_all("x").unwrap(), ["start", "2"]);
+    db.put("journal", "preserve").unwrap();
+    let before = fs::read(db.path()).unwrap();
+    assert!(!db.compare_exchange("x", None, "no").unwrap());
+    assert!(!db.compare_exchange("x", Some("2"), "no").unwrap());
+    assert!(!db.compare_exchange("missing", Some("value"), "no").unwrap());
+    assert!(db.compare_exchange("x", Some("start"), "start").unwrap());
+    assert!(!db.rename_key("x", "y").unwrap());
+    assert!(!db.rename_key("x", "x").unwrap());
+    assert!(!db.rename_key("unknown", "new").unwrap());
+    assert_eq!(db.remove_prefix("none").unwrap(), 0);
+    assert_eq!(fs::read(db.path()).unwrap(), before);
+    assert!(db.compare_exchange("x", Some("start"), "next").unwrap());
+    assert!(db.compare_exchange("new", None, "one").unwrap());
+    assert!(db.rename_key("x", "grp/é").unwrap());
+    assert_eq!(db.get_all("grp/é").unwrap(), ["next", "2"]);
+    db.remove_many(["y", "journal", "none"]).unwrap();
+    assert_eq!(
+        Database::open_existing(db.path()).unwrap().keys().unwrap(),
+        ["grp/é", "grp/é", "z", "new"]
+    );
+    assert_eq!(db.remove_prefix("grp/").unwrap(), 2);
+    assert_eq!(db.values().unwrap(), ["4", "one"]);
+    assert_eq!(db.remove_prefix("").unwrap(), 2);
+    assert!(db.is_empty().unwrap());
+}
+
+#[test]
+fn conditional_writes_serialize_competing_handles() {
+    let t = Temp::new();
+    let db = t.open();
+    let typed = Builder::new(t.path("race.dat"))
+        .create_typed(&vec![])
+        .unwrap();
+    db.put("state", "start").unwrap();
+    let barrier = Arc::new(Barrier::new(6));
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let db = Database::open_existing(db.path()).unwrap();
+            let typed = TypedDatabase::open_existing(typed.path()).unwrap();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let value = i.to_string();
+                let won_text = db.compare_exchange("state", Some("start"), &value).unwrap();
+                let won_typed = typed
+                    .compare_exchange("state", None, Value::Text(value.clone()))
+                    .unwrap();
+                (value, won_text, won_typed)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.1).count(), 1);
+    assert_eq!(results.iter().filter(|r| r.2).count(), 1);
+    assert_eq!(
+        db.get("state").unwrap().unwrap(),
+        results.iter().find(|r| r.1).unwrap().0
+    );
+    assert_eq!(
+        typed.get_text("state").unwrap().unwrap(),
+        results.iter().find(|r| r.2).unwrap().0
+    );
 }

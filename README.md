@@ -13,8 +13,8 @@ Data is stored in `.dat` files using a compact binary format: each entry is enco
 - Checksummed snapshots and append records, with recovery of incomplete trailing records
 - Coordinated access from multiple cooperating processes on a local filesystem
 - Synced single-key commits and atomic snapshot transactions
-- Built-in logger that tracks every read, write, update, and delete operation
-- Simple API through a single `Instance` struct
+- Optional `Instance` write logging and explicit read logging
+- Cached access through `Instance`, configurable text storage through `Database`, and raw binary snapshots through `TypedDatabase`
 
 ---
 
@@ -24,8 +24,10 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "1.1.0"
+injekt2 = "1.2.0"
 ```
+
+See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v1.2.0/STRUCTS.md) for 1.2.0 examples covering bulk operations, conditional writes, cached reads and borrowed data.
 
 ---
 
@@ -124,7 +126,9 @@ The main entry point for all database operations.
 
 ### `Logger`
 
-Tracks every operation performed during a session, separated by type.
+Records pairs in separate action buckets. `Instance` logs single-key writes
+by default. Reads only enter the log when explicitly recorded. See the
+[logging and cache guide](STRUCTS.md#logging-and-cached-reads).
 
 | Method | Description |
 |--------|-------------|

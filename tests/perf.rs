@@ -16,6 +16,59 @@ fn median(mut xs: Vec<f64>) -> f64 {
     xs.sort_by(f64::total_cmp);
     xs[xs.len() / 2]
 }
+
+/// Compare cached reads with the logging flag off/on, then explicitly log
+/// a copy of each pair. Excludes database setup, I/O and dropping the log.
+#[test]
+#[ignore]
+fn cached_read_logging() {
+    use injekt2::shard::Logger;
+
+    let dir = Temp(std::env::temp_dir().join(format!(
+        "injekt-log-bench-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let mut db = Instance::init(dir.0.join("log.dat").to_str().unwrap()).unwrap();
+    db.set_file_content(
+        (0..10000)
+            .map(|i| (format!("key{i:06}"), "x".repeat(128)))
+            .collect(),
+    );
+    let queries: Vec<_> = (0..10000)
+        .map(|i| format!("key{:06}", i * 7919 % 10000))
+        .collect();
+    let mut samples = [vec![], vec![], vec![]];
+    for rep in 0..12 {
+        for step in 0..3 {
+            let mode = (rep + step) % 3;
+            db.set_log(mode != 0);
+            let mut log = Logger::default();
+            let start = Instant::now();
+            for k in &queries {
+                let v = black_box(db.get_cached_value(k)).unwrap();
+                if mode == 2 {
+                    log.add_read((k.clone(), v.to_owned()));
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(
+                log.get_read().len(),
+                if mode == 2 { queries.len() } else { 0 }
+            );
+            assert!(db.get_logger().get_read().is_empty());
+            if rep >= 3 {
+                samples[mode].push(ms);
+            }
+        }
+    }
+    let [off, on, explicit] = samples.map(median);
+    println!(
+        "10,000 cached reads, 128-byte values: off {off:.3} ms, on {on:.3} ms, explicit copies {explicit:.3} ms"
+    );
+}
+
 #[test]
 #[ignore]
 fn lookup_and_refresh() {

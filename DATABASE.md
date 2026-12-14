@@ -1,4 +1,4 @@
-# Configurable database API (v1.0.0)
+# Configurable database API
 
 The new `injekt2::database::Database` API uses the existing native snapshot and journal format and the same persistent `.injekt-lock` protocol as `shard::Instance`. It does not require a data migration or external dependencies. The original API remains available.
 
@@ -50,6 +50,9 @@ fn main() -> injekt2::database::Result<()> {
 
 ## API and semantics
 
+See the [expanded struct API](STRUCTS.md) for the 1.2.0 multi-key,
+conditional write, configuration and inspection methods.
+
 | Method | Behavior |
 | --- | --- |
 | insert | Inserts only if absent; bool indicates modification |
@@ -69,7 +72,7 @@ The new API preserves exact UTF-8 whitespace and uses case-sensitive keys, unlik
 
 Streaming builds an index of keys and value offsets, verifies the full file, and visits values one at a time under a shared lock. It does not materialize all values at once. Ordinary reads rebuild the index and verify the file each time: this is a bounded-memory inspection/access API, not the same as the cached O(1) lookups in Instance. Batch, backup, and checkpoint paths may load the full live dataset, bounded by configured logical limits. No callbacks should reenter the same database while holding a lease; locks may time out or deadlock in blocking mode.
 
-Binary values use the explicit string prefix `injekt:hex:v1:` followed by lowercase hex. This represents all byte sequences including empty and non-UTF-8 data, but doubles the payload size plus the prefix. The existing string format is unchanged. Text APIs see the encoded string; get_bytes interprets only this canonical encoding. A text value that happens to match the encoding is indistinguishable from binary when explicitly decoded; use binary-designated keys as an application convention. Native typed binary storage is not implemented.
+In `Database`, binary values use the explicit string prefix `injekt:hex:v1:` followed by lowercase hex. This represents all byte sequences including empty and non-UTF-8 data, but doubles the payload size plus the prefix. Text APIs see the encoded string. `get_bytes` interprets only this canonical encoding. Literal text matching the encoding is indistinguishable from encoded binary. Use `TypedDatabase` for native raw bytes with an explicit type marker.
 
 ## Integrity and error contracts
 

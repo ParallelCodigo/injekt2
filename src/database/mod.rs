@@ -1,8 +1,11 @@
 //! Configurable, resource-limited database access using the original Injekt format.
 //! The legacy Instance API is unchanged. Operations coordinate through .injekt-lock.
+mod config;
+mod operations;
 mod scan;
 mod typed;
 use crate::{reliability, shard::TErrors, storage};
+use operations::Snapshot;
 use std::{
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
@@ -43,6 +46,11 @@ pub enum Error {
     Missing(PathBuf),
     InvalidConfig(&'static str),
     InvalidBinary,
+    /// A typed read requested a different value kind than the one stored.
+    TypeMismatch {
+        expected: &'static str,
+        actual: &'static str,
+    },
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,6 +77,9 @@ impl fmt::Display for Error {
             Self::Missing(p) => write!(f, "database missing: {}", p.display()),
             Self::InvalidConfig(s) => write!(f, "invalid configuration: {s}"),
             Self::InvalidBinary => write!(f, "value is not canonical Injekt hex-encoded binary"),
+            Self::TypeMismatch { expected, actual } => {
+                write!(f, "expected {expected}, found {actual}")
+            }
         }
     }
 }
@@ -136,7 +147,8 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn validate(&self) -> Result<()> {
+    /// Check that the configured bounds are consistent and fit the file format.
+    pub fn validate(&self) -> Result<()> {
         if self.max_file_bytes < storage::SNAPSHOT_HEADER as u64
             || self.max_file_bytes > usize::MAX as u64
             || self.max_key_bytes >= u32::MAX as u64 - 2
@@ -153,7 +165,7 @@ impl Limits {
         limit("key bytes", k.len() as u64, self.max_key_bytes)?;
         limit("value bytes", v.len() as u64, self.max_value_bytes)
     }
-    fn projected(&self, count: u64, live: u64, keys: u64) -> Result<()> {
+    fn projected(&self, count: u64, live: u64, keys: u64, row_overhead: u64) -> Result<u64> {
         limit("entries", count, self.max_entries)?;
         limit("records", count, self.max_records)?;
         limit("live bytes", live, self.max_live_bytes)?;
@@ -162,12 +174,13 @@ impl Limits {
             add(
                 live,
                 count
-                    .checked_mul(8)
+                    .checked_mul(row_overhead)
                     .ok_or(Error::InvalidConfig("size overflow"))?,
             )?,
             storage::SNAPSHOT_HEADER as u64,
         )?;
-        limit("file bytes", size, self.max_file_bytes)
+        limit("file bytes", size, self.max_file_bytes)?;
+        Ok(size)
     }
     fn rows(&self, rows: &[(String, String)]) -> Result<u64> {
         limit("entries", rows.len() as u64, self.max_entries)?;
@@ -178,19 +191,7 @@ impl Limits {
             keys = add(keys, k.len() as u64)?;
             bytes = add(bytes, add(k.len() as u64, v.len() as u64)?)?;
         }
-        limit("live bytes", bytes, self.max_live_bytes)?;
-        limit("index key bytes", keys, self.max_index_key_bytes)?;
-        let size = add(
-            add(
-                bytes,
-                (rows.len() as u64)
-                    .checked_mul(8)
-                    .ok_or(Error::InvalidConfig("size overflow"))?,
-            )?,
-            storage::SNAPSHOT_HEADER as u64,
-        )?;
-        limit("file bytes", size, self.max_file_bytes)?;
-        Ok(size)
+        self.projected(rows.len() as u64, bytes, keys, String::ROW_OVERHEAD)
     }
 }
 #[derive(Clone, Debug)]
@@ -215,7 +216,8 @@ impl Default for Options {
     }
 }
 impl Options {
-    fn validate(&self) -> Result<()> {
+    /// Check the limits and checkpoint policy without touching the filesystem.
+    pub fn validate(&self) -> Result<()> {
         self.limits.validate()?;
         if self.auto_checkpoint && self.checkpoint_threshold == 0 {
             return Err(Error::InvalidConfig(
@@ -425,10 +427,7 @@ fn publish_rows_format(
 }
 impl Database {
     pub fn builder(path: impl AsRef<Path>) -> Builder {
-        Builder {
-            path: path.as_ref().to_owned(),
-            options: Options::default(),
-        }
+        Builder::new(path)
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder(path).open()
@@ -572,7 +571,9 @@ impl Database {
             }
             BatchEdit::Clear => unreachable!(),
         }
-        self.options.limits.projected(entries, live, live_keys)?;
+        self.options
+            .limits
+            .projected(entries, live, live_keys, String::ROW_OVERHEAD)?;
         let change = match &edit {
             BatchEdit::Insert(k, v) => storage::Change::Insert(k, v),
             BatchEdit::Put(k, v) => storage::Change::Upsert(k, v),
@@ -657,13 +658,20 @@ impl Database {
     /// This callback is trusted Rust code; limits constrain the committed result,
     /// not arbitrary allocations performed inside the callback.
     pub fn transaction<T>(&self, edit: impl FnOnce(&mut Rows) -> Result<T>) -> Result<T> {
+        self.edit_snapshot(|rows| edit(rows).map(Snapshot::Publish))
+    }
+    fn edit_snapshot<T>(&self, edit: impl FnOnce(&mut Rows) -> Result<Snapshot<T>>) -> Result<T> {
         let _g = self.guard(true)?;
         let mut scan = self.scan()?;
         let mut rows = scan.collect()?;
         drop(scan);
-        let value = edit(&mut rows)?;
-        publish_rows(&self.path, &rows, &self.options.limits, false)?;
-        Ok(value)
+        match edit(&mut rows)? {
+            Snapshot::Keep(value) => Ok(value),
+            Snapshot::Publish(value) => {
+                publish_rows(&self.path, &rows, &self.options.limits, false)?;
+                Ok(value)
+            }
+        }
     }
     pub fn checkpoint(&self) -> Result<()> {
         self.batch(std::iter::empty())
@@ -803,15 +811,26 @@ fn validate_edit(edit: &BatchEdit, l: &Limits) -> Result<()> {
     }
 }
 
-struct BatchState {
-    rows: Vec<Option<(String, String)>>,
+/// Both snapshot formats use the same ordered batch index. INJ3 adds a type tag.
+trait Payload {
+    const ROW_OVERHEAD: u64;
+    fn byte_len(&self) -> usize;
+}
+impl Payload for String {
+    const ROW_OVERHEAD: u64 = 8;
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+}
+struct BatchState<V> {
+    rows: Vec<Option<(String, V)>>,
     keys: std::collections::HashMap<String, Vec<usize>>,
     count: u64,
     live: u64,
     key_bytes: u64,
 }
-impl BatchState {
-    fn new(rows: Rows) -> Self {
+impl<V: Payload> BatchState<V> {
+    fn new(rows: Vec<(String, V)>) -> Self {
         let mut s = Self {
             rows: vec![],
             keys: Default::default(),
@@ -824,9 +843,9 @@ impl BatchState {
         }
         s
     }
-    fn insert(&mut self, k: String, v: String) {
+    fn insert(&mut self, k: String, v: V) {
         self.count += 1;
-        self.live += (k.len() + v.len()) as u64;
+        self.live += k.len() as u64 + v.byte_len() as u64;
         self.key_bytes += k.len() as u64;
         self.keys
             .entry(k.clone())
@@ -834,41 +853,29 @@ impl BatchState {
             .push(self.rows.len());
         self.rows.push(Some((k, v)));
     }
-    fn apply(&mut self, edit: BatchEdit, l: &Limits) -> Result<()> {
-        match edit {
-            BatchEdit::Insert(k, v) => {
-                if !self.keys.contains_key(&k) {
-                    self.insert(k, v);
-                }
+    fn set(&mut self, k: String, v: V, replace: bool) {
+        if let Some(ids) = self.keys.get(&k) {
+            if replace {
+                let row = self.rows[ids[0]].as_mut().unwrap();
+                self.live = self.live - row.1.byte_len() as u64 + v.byte_len() as u64;
+                row.1 = v;
             }
-            BatchEdit::Put(k, v) => {
-                if let Some(ids) = self.keys.get(&k) {
-                    let row = self.rows[ids[0]].as_mut().unwrap();
-                    self.live = self.live - row.1.len() as u64 + v.len() as u64;
-                    row.1 = v;
-                } else {
-                    self.insert(k, v);
-                }
-            }
-            BatchEdit::Remove(k) => {
-                if let Some(ids) = self.keys.remove(&k) {
-                    for i in ids {
-                        let (k, v) = self.rows[i].take().unwrap();
-                        self.count -= 1;
-                        self.live -= (k.len() + v.len()) as u64;
-                        self.key_bytes -= k.len() as u64;
-                    }
-                }
-            }
-            BatchEdit::Clear => {
-                self.rows.clear();
-                self.keys.clear();
-                self.count = 0;
-                self.live = 0;
-                self.key_bytes = 0;
+        } else {
+            self.insert(k, v);
+        }
+    }
+    fn remove(&mut self, key: &str) {
+        if let Some(ids) = self.keys.remove(key) {
+            for i in ids {
+                let (k, v) = self.rows[i].take().unwrap();
+                self.count -= 1;
+                self.live -= k.len() as u64 + v.byte_len() as u64;
+                self.key_bytes -= k.len() as u64;
             }
         }
-        l.projected(self.count, self.live, self.key_bytes)?;
+    }
+    fn check(&mut self, l: &Limits) -> Result<()> {
+        l.projected(self.count, self.live, self.key_bytes, V::ROW_OVERHEAD)?;
         if self.rows.len() as u64 > self.count.saturating_mul(2).saturating_add(1024) {
             let rows = std::mem::take(&mut self.rows)
                 .into_iter()
@@ -878,7 +885,19 @@ impl BatchState {
         }
         Ok(())
     }
-    fn finish(self) -> Rows {
+    fn finish(self) -> Vec<(String, V)> {
         self.rows.into_iter().flatten().collect()
+    }
+}
+
+impl BatchState<String> {
+    fn apply(&mut self, edit: BatchEdit, limits: &Limits) -> Result<()> {
+        match edit {
+            BatchEdit::Insert(k, v) => self.set(k, v, false),
+            BatchEdit::Put(k, v) => self.set(k, v, true),
+            BatchEdit::Remove(k) => self.remove(&k),
+            BatchEdit::Clear => *self = Self::new(Vec::new()),
+        }
+        self.check(limits)
     }
 }
