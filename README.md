@@ -37,14 +37,12 @@ See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v1.
 
 ### Install and launch
 
-The published GPUI companion application, **v0.3.0**, uses Injekt2 1.0.0 and is available on [crates.io](https://crates.io/crates/injekt-admin):
+[Injekt Admin v0.4.1](https://github.com/ParallelCodigo/injekt-admin/releases/tag/v0.4.1) uses Injekt2 1.1.0. Install the desktop app separately from [crates.io](https://crates.io/crates/injekt-admin).
 
 ```sh
-cargo install injekt-admin --version 0.3.0 --locked
+cargo install injekt-admin --version 0.4.1 --locked
 injekt-admin
 ```
-
-The desktop application has been built and tested locally.
 
 ### Desktop tools
 
@@ -57,7 +55,7 @@ The desktop application has been built and tested locally.
 
 The GUI is optional and distributed separately; adding `injekt2` to a Rust project does not pull in GUI dependencies. Injekt Admin uses the existing Injekt2 API and storage format. It does not provide SQL, relational schemas, remote database servers, or cross-database transactions. Detailed journal diagnostics and memory profiling remain limited.
 
-The GPUI v0.3.0 release adds read-only sessions, configurable engine settings, native integrity reports and tail recovery, streaming queries, atomic batches, binary tools and native backup/restore. Fourteen automated tests and a local startup check passed. See the [GUI release](https://github.com/ParallelCodigo/injekt-admin/releases/tag/v0.3.0) for details and limitations.
+See the [desktop guide](https://github.com/ParallelCodigo/injekt-admin#readme) for workspace setup, transaction commands and limitations. Check the [latest release](https://github.com/ParallelCodigo/injekt-admin/releases/latest) for updates.
 
 [GUI source repository](https://github.com/ParallelCodigo/injekt-admin) · [GUI crate](https://crates.io/crates/injekt-admin)
 
