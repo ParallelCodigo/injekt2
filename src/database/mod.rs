@@ -3,7 +3,7 @@
 mod cache;
 mod config;
 mod journal;
-pub use journal::{JournalDatabase, JournalEdit};
+pub use journal::{Durability, JournalDatabase, JournalEdit, JournalReport};
 mod operations;
 mod scan;
 mod typed;

@@ -128,3 +128,86 @@ fn cooperating_handles_and_repeated_checkpoints() {
         db.entries().unwrap()
     );
 }
+
+#[test]
+fn inspect_repair_full_check_and_read_only() {
+    use std::io::Write;
+    let t = Temp::new();
+    let d = Db::open(t.path()).unwrap();
+    d.put("k", Binary(vec![12; 500])).unwrap();
+    let original = fs::read(t.path()).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(t.path())
+        .unwrap()
+        .write_all(b"TX01")
+        .unwrap();
+    let ro = Db::open_with(t.path(), Options::read_only()).unwrap();
+    let report = ro.inspect().unwrap();
+    assert_eq!(report.recoverable_tail_bytes, 4);
+    assert_eq!(report.valid_bytes, original.len() as u64);
+    assert_eq!(report.live_bytes, 501);
+    assert!(matches!(ro.recover_tail(), Err(Error::ReadOnly)));
+    assert!(matches!(ro.sync(), Err(Error::ReadOnly)));
+    assert_eq!(d.recover_tail().unwrap(), 4);
+    assert_eq!(d.recover_tail().unwrap(), 0);
+    assert_eq!(fs::read(t.path()).unwrap(), original);
+    let mut corrupt = original;
+    let i = corrupt.len() - 10;
+    corrupt[i] ^= 64;
+    fs::write(t.path(), &corrupt).unwrap();
+    assert!(matches!(d.recover_tail(), Err(Error::Corrupt { .. })));
+    assert_eq!(fs::read(t.path()).unwrap(), corrupt);
+}
+#[test]
+fn durability_and_retention_controls() {
+    use injekt2::database::Durability::*;
+    let t = Temp::new();
+    let d = Db::open(t.path()).unwrap();
+    assert_eq!(d.durability(), Immediate);
+    for policy in [Deferred, DataOnly, Immediate] {
+        let b = d.clone().with_durability(policy).with_cache_budget(1);
+        b.put("key", Text(format!("{policy:?}"))).unwrap();
+        b.sync().unwrap();
+        assert_eq!(b.cached_index_bytes(), 0);
+        assert_eq!(d.get("key").unwrap(), Some(Text(format!("{policy:?}"))));
+        assert!(d.cached_index_bytes() > 0);
+        d.clear_cache();
+        assert_eq!(d.cached_index_bytes(), 0);
+    }
+}
+#[test]
+fn streaming_rewrite_preserves_mixed_edits_and_callback_errors() {
+    let t = Temp::new();
+    let mut opts = Options::default();
+    opts.limits.max_records = 100;
+    opts.limits.max_entries = 100;
+    let d = Db::open_with(t.path(), opts).unwrap();
+    d.batch((0..100).map(|i| Put(format!("{i:03}"), Binary(vec![i; 4096]))))
+        .unwrap();
+    d.batch([
+        Put("003".into(), Text("updated".into())),
+        Remove("000".into()),
+    ])
+    .unwrap();
+    let report = d.inspect().unwrap();
+    assert_eq!(report.records, 99);
+    let mut count = 0;
+    d.for_each(|k, v| {
+        count += 1;
+        if k == "003" {
+            assert_eq!(v, &Text("updated".into()))
+        } else {
+            assert_eq!(v, &Binary(vec![k.parse().unwrap(); 4096]))
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 99);
+    assert!(
+        d.for_each(|_, _| Err(Error::InvalidConfig("stop")))
+            .is_err()
+    );
+    d.checkpoint().unwrap();
+    assert_eq!(d.inspect().unwrap().entries, 99);
+}

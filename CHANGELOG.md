@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.0] - 2026-12-15
+
+The journal publisher now uses the same platform-specific directory sync handling as INJ2 and INJ3.
+
+The IJ31 engine adds full inspection, explicit torn-tail repair, three append durability settings, an index retention budget, streaming iteration and streaming checkpoints. See the [journal guide](JOURNAL.md) for sync guarantees.
+
+
 ## [1.4.0] - 2026-12-15
 
 Use `JournalDatabase` for incremental text and binary updates, atomic mixed batches and explicit checkpoints. The opt-in IJ31 format has unique keys. [Migration and recovery](JOURNAL.md) explains how to copy existing data.

@@ -39,6 +39,11 @@ struct State {
     keys: u64,
 }
 impl State {
+    fn cost(&self) -> u64 {
+        self.keys
+            .saturating_add((self.rows.len() as u64).saturating_mul(128))
+    }
+
     fn install(&mut self, key: String, value: Option<Location>) {
         let k = key.len() as u64;
         if let Some(old) = self.rows.remove(&key) {
@@ -222,57 +227,98 @@ fn measure(delta: &Changes) -> Result<u64> {
         )
     })
 }
+struct FrameWriter<W: Write> {
+    writer: W,
+    crc: u32,
+    pos: u64,
+    end: u64,
+}
+impl<W: Write> FrameWriter<W> {
+    fn new(mut writer: W, start: u64, bytes: u64) -> io::Result<Self> {
+        let n = bytes - FRAME;
+        writer.write_all(START)?;
+        writer.write_all(&n.to_le_bytes())?;
+        writer.write_all(&(!n).to_le_bytes())?;
+        Ok(Self {
+            writer,
+            crc: u32::MAX,
+            pos: start + 20,
+            end: start + bytes - 8,
+        })
+    }
+    fn edit(&mut self, k: &str, v: Option<&Value>) -> io::Result<Option<Location>> {
+        let (kind, data) = v.map_or((2, &[][..]), Value::parts);
+        let mut b = [0; 9];
+        b[0] = kind;
+        b[1..5].copy_from_slice(&(k.len() as u32).to_le_bytes());
+        b[5..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        for part in [b.as_slice(), k.as_bytes(), data] {
+            self.writer.write_all(part)?;
+            self.crc = storage::crc_update(self.crc, part);
+        }
+        self.pos += 9 + k.len() as u64;
+        let loc = v.map(|_| Location {
+            offset: self.pos,
+            n: data.len() as u32,
+            kind,
+            crc: storage::checksum(data),
+        });
+        self.pos += data.len() as u64;
+        Ok(loc)
+    }
+    fn finish(mut self) -> io::Result<()> {
+        if self.pos != self.end {
+            return Err(io::Error::other("inconsistent journal payload size"));
+        }
+        self.writer.write_all(&(!self.crc).to_le_bytes())?;
+        self.writer.write_all(END)?;
+        self.writer.flush()
+    }
+}
 fn write_frame(
     w: &mut impl Write,
     start: u64,
     delta: &Changes,
     bytes: u64,
 ) -> io::Result<Vec<(String, Option<Location>)>> {
-    let size = bytes - FRAME;
-    w.write_all(START)?;
-    w.write_all(&size.to_le_bytes())?;
-    w.write_all(&(!size).to_le_bytes())?;
-    let mut crc = u32::MAX;
-    let mut pos = start + 20;
+    let mut frame = FrameWriter::new(w, start, bytes)?;
     let mut edits = Vec::with_capacity(delta.len());
     for (k, v) in delta {
-        let (kind, data) = v.as_ref().map_or((2, &[][..]), Value::parts);
-        let mut b = [0; 9];
-        b[0] = kind;
-        b[1..5].copy_from_slice(&(k.len() as u32).to_le_bytes());
-        b[5..].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        for part in [b.as_slice(), k.as_bytes(), data] {
-            w.write_all(part)?;
-            crc = storage::crc_update(crc, part);
-        }
-        pos += 9 + k.len() as u64;
-        edits.push((
-            k.clone(),
-            v.as_ref().map(|_| Location {
-                offset: pos,
-                n: data.len() as u32,
-                kind,
-                crc: storage::checksum(data),
-            }),
-        ));
-        pos += data.len() as u64;
+        edits.push((k.clone(), frame.edit(k, v.as_ref())?))
     }
-    w.write_all(&(!crc).to_le_bytes())?;
-    w.write_all(END)?;
-    w.flush()?;
+    frame.finish()?;
     Ok(edits)
 }
 
-fn publish(path: &Path, rows: &Changes, l: &Limits, new: bool) -> Result<()> {
-    let size = State::default().projected(rows, l)?;
+fn publish(path: &Path, rows: &Changes, l: &Limits, source: Option<(&State, File)>) -> Result<()> {
+    let new = source.is_none();
+    let size = match &source {
+        Some((s, _)) => s.projected(rows, l)?,
+        None => State::default().projected(rows, l)?,
+    };
     let temp = reliability::temporary(path);
     let file = File::create_new(&temp).map_err(|e| ioerr("create journal", path, e))?;
     let result = (|| {
         let mut w = BufWriter::new(file);
-        w.write_all(&header(size))
-            .and_then(|_| write_frame(&mut w, HEADER, rows, size - HEADER))
-            .and_then(|_| w.get_ref().sync_all())
-            .map_err(|e| ioerr("write journal base", path, e))?;
+        let err = |e| ioerr("write journal base", path, e);
+        w.write_all(&header(size)).map_err(err)?;
+        let mut frame = FrameWriter::new(&mut w, HEADER, size - HEADER).map_err(err)?;
+        // Reuse the live offset index and load at most one old value at a time.
+        if let Some((state, mut f)) = source {
+            for (k, &loc) in &state.rows {
+                if !rows.contains_key(k) {
+                    let value = read_value(&mut f, path, loc)?;
+                    frame.edit(k, Some(&value)).map_err(err)?;
+                }
+            }
+        }
+        for (k, v) in rows {
+            if v.is_some() {
+                frame.edit(k, v.as_ref()).map_err(err)?;
+            }
+        }
+        frame.finish().map_err(err)?;
+        w.get_ref().sync_all().map_err(err)?;
         drop(w);
         if new {
             fs::hard_link(&temp, path).map_err(|e| {
@@ -298,6 +344,8 @@ type CachedState = Option<(reliability::Stamp, State)>;
 /// same lock protocol as INJ2. Opening never changes existing formats.
 #[derive(Clone)]
 pub struct JournalDatabase {
+    durability: Durability,
+    cache_budget: u64,
     path: PathBuf,
     options: Options,
     cache: Arc<Mutex<CachedState>>,
@@ -309,7 +357,123 @@ impl fmt::Debug for JournalDatabase {
             .finish_non_exhaustive()
     }
 }
+/// Sync policy for journal appends. Creation, checkpoint and repair always sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Flush file data and metadata before returning.
+    #[default]
+    Immediate,
+    /// Request a data sync, including metadata required to retrieve it.
+    DataOnly,
+    /// Flush userspace buffers. An OS/power failure can lose acknowledged writes.
+    /// Call sync() to establish a durable boundary.
+    Deferred,
+}
+impl Durability {
+    fn sync(self, f: &File) -> io::Result<()> {
+        match self {
+            Self::Immediate => f.sync_all(),
+            Self::DataOnly => f.sync_data(),
+            Self::Deferred => Ok(()),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalReport {
+    pub valid_bytes: u64,
+    pub recoverable_tail_bytes: u64,
+    pub base_bytes: u64,
+    pub live_bytes: u64,
+    pub entries: u64,
+    pub records: u64,
+    pub estimated_index_bytes: u64,
+}
 impl JournalDatabase {
+    #[must_use]
+    pub fn with_durability(mut self, policy: Durability) -> Self {
+        self.durability = policy;
+        self
+    }
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+    /// Limit index retention between operations. This is an estimate, not
+    /// a process memory limit. Zero forces full validation on every access.
+    #[must_use]
+    pub fn with_cache_budget(mut self, bytes: u64) -> Self {
+        self.cache = Default::default();
+        self.cache_budget = bytes;
+        self
+    }
+    pub fn clear_cache(&self) {
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    pub fn cached_index_bytes(&self) -> u64 {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |(_, s)| s.cost())
+    }
+    /// Make prior deferred commits durable under the writer lock.
+    pub fn sync(&self) -> Result<()> {
+        self.access(true, |_, f, _| {
+            f.sync_all()
+                .map_err(|e| ioerr("sync journal", &self.path, e))?;
+            Ok(((), true))
+        })
+    }
+    /// Always re-read and validate the complete journal.
+    pub fn inspect(&self) -> Result<JournalReport> {
+        self.check(false)
+    }
+    /// Validate first, then discard only an incomplete trailing transaction.
+    pub fn recover_tail(&self) -> Result<u64> {
+        Ok(self.check(true)?.recoverable_tail_bytes)
+    }
+    fn check(&self, repair: bool) -> Result<JournalReport> {
+        if repair && self.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let _guard = lock(&self.path, repair, self.options.lock_timeout)?;
+        self.clear_cache();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(repair)
+            .open(&self.path)
+            .map_err(|e| ioerr("open journal", &self.path, e))?;
+        let len = f
+            .metadata()
+            .map_err(|e| ioerr("journal metadata", &self.path, e))?
+            .len();
+        let s = replay(&mut f, &self.path, len, &self.options.limits)?;
+        let tail = len - s.end;
+        if repair && tail > 0 {
+            f.set_len(s.end)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| ioerr("recover tail", &self.path, e))?;
+        }
+        Ok(JournalReport {
+            valid_bytes: s.end,
+            recoverable_tail_bytes: tail,
+            base_bytes: s.base,
+            live_bytes: s.live,
+            entries: s.rows.len() as u64,
+            records: s.records,
+            estimated_index_bytes: s.cost(),
+        })
+    }
+    /// Visit live rows in key order with one decoded value at a time.
+    /// Do not reenter this database from the callback.
+    pub fn for_each(&self, mut visit: impl FnMut(&str, &Value) -> Result<()>) -> Result<()> {
+        self.access(false, |s, mut f, _| {
+            for (k, &loc) in &s.rows {
+                visit(k, &read_value(&mut f, &self.path, loc)?)?
+            }
+            Ok(((), true))
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -319,6 +483,8 @@ impl JournalDatabase {
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let db = Self {
+            durability: Durability::default(),
+            cache_budget: u64::MAX,
             path: canonical(path.as_ref())?,
             options,
             cache: Default::default(),
@@ -330,7 +496,7 @@ impl JournalDatabase {
                 if !create {
                     return Err(Error::Missing(db.path.clone()));
                 }
-                publish(&db.path, &Changes::new(), &db.options.limits, true)?;
+                publish(&db.path, &Changes::new(), &db.options.limits, None)?;
             }
         }
         db.len()?;
@@ -353,7 +519,7 @@ impl JournalDatabase {
         }
         {
             let _guard = lock(&path, true, options.lock_timeout)?;
-            publish(&path, &initial, &options.limits, true)?;
+            publish(&path, &initial, &options.limits, None)?;
         }
         Self::open_with(path, options)
     }
@@ -383,7 +549,7 @@ impl JournalDatabase {
             _ => replay(&mut f, &self.path, stamp.len, &self.options.limits)?,
         };
         let (value, keep) = run(&mut state, f, stamp.len)?;
-        if keep {
+        if keep && self.cache_budget > 0 && state.cost() <= self.cache_budget {
             if !write {
                 *slot = Some((stamp, state))
             } else if let Ok(current) = self.stamp() {
@@ -424,7 +590,7 @@ impl JournalDatabase {
     pub fn remove(&self, key: impl Into<String>) -> Result<()> {
         self.batch([JournalEdit::Remove(key.into())])
     }
-    /// Commit all edits in a single synced frame, with one final value per key.
+    /// Commit all edits in a single frame, with one final value per key.
     pub fn batch(&self, edits: impl IntoIterator<Item = JournalEdit>) -> Result<()> {
         let l = &self.options.limits;
         let mut delta = Changes::new();
@@ -449,7 +615,7 @@ impl JournalDatabase {
     pub fn checkpoint(&self) -> Result<()> {
         self.commit(Changes::new(), true)
     }
-    fn commit(&self, mut delta: Changes, force: bool) -> Result<()> {
+    fn commit(&self, delta: Changes, force: bool) -> Result<()> {
         let l = &self.options.limits;
         self.access(true, |s, mut f, len| {
             if !force && delta.is_empty() {
@@ -465,14 +631,7 @@ impl JournalDatabase {
                 || (self.options.auto_checkpoint
                     && end - s.base >= self.options.checkpoint_threshold.max(s.base))
             {
-                for (k, &loc) in &s.rows {
-                    if !delta.contains_key(k) {
-                        delta.insert(k.clone(), Some(read_value(&mut f, &self.path, loc)?));
-                    }
-                }
-                delta.retain(|_, v| v.is_some());
-                drop(f);
-                publish(&self.path, &delta, l, false)?;
+                publish(&self.path, &delta, l, Some((s, f)))?;
                 return Ok(((), false));
             }
             if len != s.end {
@@ -482,7 +641,7 @@ impl JournalDatabase {
             f.seek(SeekFrom::Start(s.end))
                 .map_err(|e| ioerr("seek journal", &self.path, e))?;
             let result = write_frame(&mut BufWriter::new(&f), s.end, &delta, bytes)
-                .and_then(|edits| f.sync_all().map(|_| edits));
+                .and_then(|edits| self.durability.sync(&f).map(|_| edits));
             let changes = match result {
                 Ok(c) => c,
                 Err(e) => {
@@ -505,4 +664,35 @@ fn validate(k: &str, v: Option<&Value>, l: &Limits) -> Result<()> {
         limit("value bytes", v.byte_len() as u64, l.max_value_bytes)?
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct FailingWriter(usize);
+    impl Write for FailingWriter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("injected write error"));
+            }
+            let n = b.len().min(self.0);
+            self.0 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn every_short_write_is_reported() {
+        let delta = Changes::from([
+            ("a".into(), Some(Value::Binary(vec![0, 255]))),
+            ("b".into(), None),
+        ]);
+        let bytes = measure(&delta).unwrap();
+        for i in 0..bytes {
+            assert!(write_frame(&mut FailingWriter(i as usize), HEADER, &delta, bytes).is_err());
+        }
+        assert!(write_frame(&mut FailingWriter(bytes as usize), HEADER, &delta, bytes).is_ok());
+    }
 }

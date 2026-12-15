@@ -45,5 +45,36 @@ Each new open replays the file. Explicit checkpoints and automatic compaction
 replace the whole base atomically. Automatic compaction occurs at the larger
 of the configured threshold and base size, or when needed to fit record/file
 limits. Batch buffers are limited by max_batch_edits and max_file_bytes.
-Checkpoints and entries() can materialize the live values. Requires local
+entries() materializes all live values. Checkpoints stream old values one at a time. Requires local
 storage that honors locks, durable sync and same-directory atomic replacement.
+
+## Recovery and durability (1.5)
+
+The default Durability::Immediate calls sync_all for each append. Choose
+Durability::DataOnly to request sync_data, or Durability::Deferred only if
+losing recent commits after an OS crash or power loss is acceptable. Deferred
+flushes to the OS. Call sync() explicitly for a durable boundary. Choosing a
+policy affects this handle and future clones. New files, repairs and checkpoints
+always request full sync. Drop has no implicit durability guarantee.
+
+    let db = JournalDatabase::open("cache.ij31")?
+        .with_durability(Durability::Deferred)
+        .with_cache_budget(8 * 1024 * 1024);
+    db.put("k", Value::Text("cached".into()))?;
+    db.sync()?;
+    let report = db.inspect()?;
+    if report.recoverable_tail_bytes > 0 {
+        db.recover_tail()?;
+    }
+
+inspect() bypasses the cached index. recover_tail() verifies again under
+exclusive lock and returns the number of bytes removed. A complete invalid
+frame is an error. Preserve the file and restore from backup in that case.
+for_each() holds a read lock. Do not reenter the database in a callback.
+
+The optional retention budget estimates key bytes plus 128 bytes per live
+entry. Zero releases the index after each call. This does not cap transient
+index construction, returned results, process RSS or user allocations. Live
+payload, field sizes, file size and record counts remain bounded by Limits.
+A checkpoint retains the key index, pending batch and at most one decoded
+old value at a time, plus I/O buffers.
