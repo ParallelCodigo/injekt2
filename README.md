@@ -1,5 +1,9 @@
 # injekt2
 
+**1.4.0 · Atomic typed journal**
+
+Use `JournalDatabase` for incremental text and binary updates, atomic mixed batches and explicit checkpoints. The opt-in IJ31 format has unique keys. [Migration and recovery](JOURNAL.md) explains how to copy existing data.
+
 **1.3.0 · Reusable read indexes**
 
 Text handles now share validated key offsets across repeated reads and seek directly to matching values. Typed handles cache first matches, including binary values. Use `clear_cache()` to release retained data. The [standalone comparison](comparison/README.md) runs identical workloads against injekt2, SQLite and redb.
@@ -28,7 +32,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "1.3.0"
+injekt2 = "1.4.0"
 ```
 
 See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v1.2.0/STRUCTS.md) for 1.2.0 examples covering bulk operations, conditional writes, cached reads and borrowed data.

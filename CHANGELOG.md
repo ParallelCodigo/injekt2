@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-15
+
+Use `JournalDatabase` for incremental text and binary updates, atomic mixed batches and explicit checkpoints. The opt-in IJ31 format has unique keys. [Migration and recovery](JOURNAL.md) explains how to copy existing data.
+
+
 ## [1.3.0] - 2026-12-15
 
 Text handles now share validated key offsets across repeated reads and seek directly to matching values. Typed handles cache first matches, including binary values. Use `clear_cache()` to release retained data. The [standalone comparison](comparison/README.md) runs identical workloads against injekt2, SQLite and redb.

@@ -21,3 +21,5 @@ locking and commit time. Percentiles are per operation (per batch for inserts).
 Parallel throughput includes spawning and joining threads. Reopening does not
 drop the OS file cache. Live file sizes include sidecars, not physical SSD writes.
 Compare repeated runs on the same machine and filesystem. No timing is a CI gate.
+
+Use ENGINE=journal for the IJ31 typed append path. It uses the same text payloads and synced commit boundaries.

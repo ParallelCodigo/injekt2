@@ -1,4 +1,6 @@
-//! A standalone client. Its dependencies never enter the injekt2 crate.
+use injekt2::database::Value;
+use injekt2::database::{JournalDatabase, JournalEdit};
+// A standalone client. Its dependencies never enter the injekt2 crate.
 use injekt2::database::{BatchEdit, Database};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use std::{
@@ -12,6 +14,7 @@ use std::{
 const TABLE: TableDefinition<&str, &str> = TableDefinition::new("kv");
 type Edit = (String, Option<String>);
 enum Engine {
+    Journal(JournalDatabase),
     Text(Database),
     Sql(rusqlite::Connection),
     Red(Arc<redb::Database>),
@@ -19,6 +22,7 @@ enum Engine {
 impl Engine {
     fn open(kind: &str, p: &Path) -> Self {
         match kind {
+            "journal" => Self::Journal(JournalDatabase::open(p).unwrap()),
             "injekt2" => Self::Text(Database::open(p).unwrap()),
             "sqlite" => {
                 let db = rusqlite::Connection::open(p).unwrap();
@@ -31,6 +35,7 @@ impl Engine {
     }
     fn reader(&self, path: &Path) -> Self {
         match self {
+            Self::Journal(d) => Self::Journal(d.clone()),
             Self::Text(d) => Self::Text(d.clone()),
             Self::Red(d) => Self::Red(d.clone()),
             Self::Sql(_) => Self::Sql(rusqlite::Connection::open(path).unwrap()),
@@ -39,6 +44,10 @@ impl Engine {
     fn get(&self, k: &str) -> Option<String> {
         use rusqlite::OptionalExtension;
         match self {
+            Self::Journal(d) => d.get(k).unwrap().map(|v| match v {
+                Value::Text(x) => x,
+                _ => panic!("unexpected binary"),
+            }),
             Self::Text(db) => db.get(k).unwrap(),
             Self::Sql(db) => db
                 .prepare_cached("SELECT v FROM kv WHERE k=?1")
@@ -55,6 +64,12 @@ impl Engine {
     }
     fn commit(&mut self, edits: &[Edit]) {
         match self {
+            Self::Journal(d) => d
+                .batch(edits.iter().map(|(k, v)| match v {
+                    Some(x) => JournalEdit::Put(k.clone(), Value::Text(x.clone())),
+                    None => JournalEdit::Remove(k.clone()),
+                }))
+                .unwrap(),
             Self::Text(db) => {
                 if let [(k, v)] = edits {
                     if let Some(v) = v {
@@ -157,7 +172,7 @@ fn main() {
     };
     let lookups: Vec<_> = (0..reads).map(|_| random()).collect();
     let mutations: Vec<_> = (0..writes).map(|_| random()).collect();
-    for kind in ["injekt2", "sqlite", "redb"] {
+    for kind in ["injekt2", "journal", "sqlite", "redb"] {
         if std::env::var("ENGINE").is_ok_and(|x| x != kind) {
             continue;
         }

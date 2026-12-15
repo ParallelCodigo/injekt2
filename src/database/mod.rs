@@ -2,6 +2,8 @@
 //! The legacy Instance API is unchanged. Operations coordinate through .injekt-lock.
 mod cache;
 mod config;
+mod journal;
+pub use journal::{JournalDatabase, JournalEdit};
 mod operations;
 mod scan;
 mod typed;

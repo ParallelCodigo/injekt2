@@ -8,7 +8,7 @@ pub enum Value {
     Binary(Vec<u8>),
 }
 impl Value {
-    fn parts(&self) -> (u8, &[u8]) {
+    pub(super) fn parts(&self) -> (u8, &[u8]) {
         match self {
             Self::Text(v) => (0, v.as_bytes()),
             Self::Binary(v) => (1, v),
