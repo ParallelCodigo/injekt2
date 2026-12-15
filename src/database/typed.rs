@@ -24,6 +24,7 @@ impl Payload for Value {
 }
 #[derive(Clone, Debug)]
 pub struct TypedDatabase {
+    cache: cache::Cache<std::collections::HashMap<String, Value>>,
     path: PathBuf,
     options: Options,
 }
@@ -192,6 +193,7 @@ impl TypedDatabase {
             return Err(Error::ReadOnly);
         }
         let db = Self {
+            cache: Default::default(),
             path: canonical(path.as_ref())?,
             options,
         };
@@ -202,6 +204,7 @@ impl TypedDatabase {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let db = Self {
+            cache: Default::default(),
             path: canonical(path.as_ref())?,
             options,
         };
@@ -221,12 +224,25 @@ impl TypedDatabase {
         let _g = self.guard(false)?;
         load(&self.path, &self.options.limits)
     }
+    /// Release cached first-match values shared by this handle and its clones.
+    pub fn clear_cache(&self) {
+        self.cache.clear()
+    }
+
+    pub(super) fn indexed(
+        &self,
+    ) -> Result<std::sync::Arc<std::collections::HashMap<String, Value>>> {
+        let _g = self.guard(false)?;
+        self.cache.read(&self.path, b"INJ3", || {
+            let mut first = std::collections::HashMap::new();
+            for (k, v) in load(&self.path, &self.options.limits)? {
+                first.entry(k).or_insert(v);
+            }
+            Ok(first)
+        })
+    }
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
-        Ok(self
-            .entries()?
-            .into_iter()
-            .find(|p| p.0 == key)
-            .map(|p| p.1))
+        Ok(self.indexed()?.get(key).cloned())
     }
     pub fn transaction<T>(&self, edit: impl FnOnce(&mut TypedRows) -> Result<T>) -> Result<T> {
         self.edit_snapshot(|rows| edit(rows).map(Snapshot::Publish))

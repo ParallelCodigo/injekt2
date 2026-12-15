@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::pairs;
-use std::{borrow::Borrow, collections::HashMap};
+use std::borrow::Borrow;
 
 /// A failed condition must not rewrite the snapshot or discard the journal.
 pub(super) enum Snapshot<T> {
@@ -87,19 +87,19 @@ impl Database {
     /// Return live keys in entry order, including duplicates, using the validated index.
     pub fn keys(&self) -> Result<Vec<String>> {
         let _g = self.guard(false)?;
-        Ok(self.scan()?.into_keys())
+        Ok(self.indexed()?.into_keys())
     }
 
     /// Read ordered live values without copying keys into the result.
     pub fn values(&self) -> Result<Vec<String>> {
         let _g = self.guard(false)?;
-        self.scan()?.values()
+        self.indexed()?.values()
     }
 
     /// Read every value for one key in entry order, including duplicates.
     pub fn get_all(&self, key: &str) -> Result<Vec<String>> {
         let _g = self.guard(false)?;
-        self.scan()?.get_all(key)
+        self.indexed()?.get_all(key)
     }
 
     /// Read first matches from one validated snapshot, in request order.
@@ -110,7 +110,7 @@ impl Database {
         keys: impl IntoIterator<Item = K>,
     ) -> Result<Vec<Option<String>>> {
         let _g = self.guard(false)?;
-        let mut scan = self.scan()?;
+        let mut scan = self.indexed()?;
         keys.into_iter().map(|k| scan.get(k.as_ref())).collect()
     }
 
@@ -204,7 +204,7 @@ impl TypedDatabase {
 
     /// Check whether the exact key occurs in a validated snapshot.
     pub fn contains_key(&self, key: &str) -> Result<bool> {
-        Ok(self.entries()?.iter().any(|p| p.0 == key))
+        Ok(self.indexed()?.contains_key(key))
     }
 
     /// Return every key in row order, including duplicates.
@@ -233,10 +233,7 @@ impl TypedDatabase {
         &self,
         keys: impl IntoIterator<Item = K>,
     ) -> Result<Vec<Option<Value>>> {
-        let mut first = HashMap::new();
-        for (k, v) in self.entries()? {
-            first.entry(k).or_insert(v);
-        }
+        let first = self.indexed()?;
         Ok(keys
             .into_iter()
             .map(|k| first.get(k.as_ref()).cloned())

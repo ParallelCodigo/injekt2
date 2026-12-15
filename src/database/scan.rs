@@ -1,7 +1,8 @@
 //! Bounded streaming validation and an in-memory index of key/value offsets.
 use super::*;
+use std::sync::Arc;
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     io::{BufReader, Read},
 };
 
@@ -82,7 +83,7 @@ impl Reader {
 }
 struct Index {
     rows: Vec<Option<Row>>,
-    keys: HashMap<String, Vec<usize>>,
+    keys: BTreeMap<String, Vec<usize>>,
     records: u64,
     key_bytes: u64,
 }
@@ -90,7 +91,7 @@ impl Index {
     fn new() -> Self {
         Self {
             rows: vec![],
-            keys: HashMap::new(),
+            keys: BTreeMap::new(),
             records: 0,
             key_bytes: 0,
         }
@@ -145,15 +146,59 @@ impl Index {
         }));
     }
 }
+pub(super) struct Indexed {
+    index: Arc<Index>,
+    stats: Statistics,
+}
 pub(super) struct Scan {
     reader: Reader,
-    index: Index,
+    index: Arc<Index>,
     pub(super) stats: Statistics,
 }
 fn corrupt(offset: u64, reason: &'static str) -> Error {
     Error::Corrupt { offset, reason }
 }
 impl Scan {
+    pub(super) fn indexed(path: &Path, l: &Limits, cache: &cache::Cache<Indexed>) -> Result<Self> {
+        let saved = cache.read(path, b"INJ2", || {
+            let s = Self::open(path, l)?;
+            Ok(Indexed {
+                index: s.index,
+                stats: s.stats,
+            })
+        })?;
+        let file = File::open(path).map_err(|e| ioerr("open indexed data", path, e))?;
+        Ok(Self {
+            reader: Reader {
+                file: BufReader::new(file),
+                path: path.to_owned(),
+                pos: 0,
+            },
+            index: saved.index.clone(),
+            stats: saved.stats.clone(),
+        })
+    }
+
+    // Walk only the requested key span, then restore insertion order.
+    pub(super) fn select(&mut self, start: &str, matches: impl Fn(&str) -> bool) -> Result<Rows> {
+        use std::ops::Bound::{Included, Unbounded};
+        let mut positions: Vec<usize> = self
+            .index
+            .keys
+            .range::<str, _>((Included(start), Unbounded))
+            .take_while(|(k, _)| matches(k))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        positions.sort_unstable();
+        positions
+            .into_iter()
+            .map(|i| {
+                let row = self.index.rows[i].as_ref().unwrap();
+                Ok((row.key.clone(), self.reader.value(row.offset, row.len)?))
+            })
+            .collect()
+    }
+
     pub(super) fn open(path: &Path, l: &Limits) -> Result<Self> {
         let file = File::open(path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -345,7 +390,7 @@ impl Scan {
         };
         Ok(Self {
             reader: r,
-            index,
+            index: Arc::new(index),
             stats,
         })
     }
@@ -377,9 +422,9 @@ impl Scan {
     pub(super) fn into_keys(self) -> Vec<String> {
         self.index
             .rows
-            .into_iter()
+            .iter()
             .flatten()
-            .map(|row| row.key)
+            .map(|row| row.key.clone())
             .collect()
     }
     pub(super) fn values(&mut self) -> Result<Vec<String>> {

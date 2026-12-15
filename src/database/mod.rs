@@ -1,5 +1,6 @@
 //! Configurable, resource-limited database access using the original Injekt format.
 //! The legacy Instance API is unchanged. Operations coordinate through .injekt-lock.
+mod cache;
 mod config;
 mod operations;
 mod scan;
@@ -304,6 +305,7 @@ pub enum BatchEdit {
 }
 #[derive(Clone, Debug)]
 pub struct Database {
+    cache: cache::Cache<scan::Indexed>,
     path: PathBuf,
     options: Options,
 }
@@ -435,7 +437,11 @@ impl Database {
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let path = canonical(path.as_ref())?;
-        let db = Self { path, options };
+        let db = Self {
+            path,
+            options,
+            cache: Default::default(),
+        };
         let _guard = db.guard(!db.options.read_only && db.options.create_if_missing)?;
         if !exists(&db.path)? {
             if db.options.read_only || !db.options.create_if_missing {
@@ -443,7 +449,7 @@ impl Database {
             }
             publish_rows(&db.path, &[], &db.options.limits, true)?;
         }
-        db.scan()?;
+        db.indexed()?;
         Ok(db)
     }
     pub fn path(&self) -> &Path {
@@ -461,27 +467,37 @@ impl Database {
     fn scan(&self) -> Result<scan::Scan> {
         scan::Scan::open(&self.path, &self.options.limits)
     }
+    /// Discard the shared read index. The next lookup repeats validation.
+    pub fn clear_cache(&self) {
+        self.cache.clear()
+    }
+    fn indexed(&self) -> Result<scan::Scan> {
+        scan::Scan::indexed(&self.path, &self.options.limits, &self.cache)
+    }
+    /// Always perform a full integrity scan.
     pub fn inspect(&self) -> Result<Statistics> {
         let _g = self.guard(false)?;
+        self.clear_cache();
         Ok(self.scan()?.stats)
     }
     pub fn statistics(&self) -> Result<Statistics> {
         self.inspect()
     }
     pub fn len(&self) -> Result<u64> {
-        Ok(self.inspect()?.entry_count)
+        let _g = self.guard(false)?;
+        Ok(self.indexed()?.stats.entry_count)
     }
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         let _g = self.guard(false)?;
-        let mut s = self.scan()?;
+        let mut s = self.indexed()?;
         s.get(key)
     }
     pub fn contains_key(&self, key: &str) -> Result<bool> {
         let _g = self.guard(false)?;
-        Ok(self.scan()?.contains(key))
+        Ok(self.indexed()?.contains(key))
     }
     /// Visits live entries in insertion order, including duplicate keys.
     /// Validates the entire file first, then retrieves one value at a time.
@@ -495,28 +511,16 @@ impl Database {
         self.scan()?.collect()
     }
     pub fn prefix(&self, prefix: &str) -> Result<Rows> {
-        let mut rows = vec![];
-        self.for_each(|k, v| {
-            if k.starts_with(prefix) {
-                rows.push((k.into(), v.into()));
-            }
-            Ok(())
-        })?;
-        Ok(rows)
+        let _g = self.guard(false)?;
+        self.indexed()?.select(prefix, |k| k.starts_with(prefix))
     }
     /// Half-open lexical range [start,end), in original entry order.
     pub fn range(&self, start: &str, end: &str) -> Result<Rows> {
         if start > end {
             return Err(Error::InvalidConfig("range start exceeds end"));
         }
-        let mut rows = vec![];
-        self.for_each(|k, v| {
-            if k >= start && k < end {
-                rows.push((k.into(), v.into()));
-            }
-            Ok(())
-        })?;
-        Ok(rows)
+        let _g = self.guard(false)?;
+        self.indexed()?.select(start, |k| k < end)
     }
     pub fn insert(&self, key: impl Into<String>, value: impl Into<String>) -> Result<bool> {
         self.single(BatchEdit::Insert(key.into(), value.into()))
@@ -647,7 +651,11 @@ impl Database {
             return Err(Error::ReadOnly);
         }
         let path = canonical(path.as_ref())?;
-        let db = Self { path, options };
+        let db = Self {
+            path,
+            options,
+            cache: Default::default(),
+        };
         let _g = db.guard(true)?;
         publish_rows(&db.path, rows, &db.options.limits, true)?;
         Ok(db)

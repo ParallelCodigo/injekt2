@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+
+## [1.3.0] - 2026-12-15
+
+Text handles now share validated key offsets across repeated reads and seek directly to matching values. Typed handles cache first matches, including binary values. Use `clear_cache()` to release retained data. The [standalone comparison](comparison/README.md) runs identical workloads against injekt2, SQLite and redb.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

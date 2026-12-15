@@ -118,6 +118,7 @@ impl Statistics {
     /// The shared lock may create a lock sidecar, but never creates the database.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         Database {
+            cache: Default::default(),
             path: canonical(path.as_ref())?,
             options: Options::read_only(),
         }

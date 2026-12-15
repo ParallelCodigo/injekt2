@@ -727,3 +727,42 @@ fn conditional_writes_serialize_competing_handles() {
         results.iter().find(|r| r.2).unwrap().0
     );
 }
+
+#[test]
+fn reusable_indexes_follow_other_handles_and_preserve_row_order() {
+    let t = Temp::new();
+    let a = Database::create_new(
+        t.path("db.dat"),
+        Options::default(),
+        &[p("b2", "2"), p("a", "0"), p("b1", "1"), p("b1", "copy")],
+    )
+    .unwrap();
+    let b = t.open();
+    assert_eq!(a.get("b1").unwrap().unwrap(), "1");
+    assert_eq!(
+        a.prefix("b").unwrap(),
+        vec![p("b2", "2"), p("b1", "1"), p("b1", "copy")]
+    );
+    assert_eq!(a.range("b", "c").unwrap(), a.prefix("b").unwrap());
+    let clone = a.clone();
+    b.put("b1", "new").unwrap();
+    assert_eq!(clone.get("b1").unwrap().unwrap(), "new");
+    b.checkpoint().unwrap();
+    b.remove("b1").unwrap();
+    assert_eq!(a.get("b1").unwrap(), None);
+    a.clear_cache();
+    assert_eq!(clone.len().unwrap(), 2);
+    let typed = TypedDatabase::create_new(
+        t.path("typed"),
+        Options::default(),
+        &vec![("x".into(), Value::Binary(vec![1]))],
+    )
+    .unwrap();
+    let other = TypedDatabase::open_existing(typed.path()).unwrap();
+    assert_eq!(typed.get_bytes("x").unwrap(), Some(vec![1]));
+    other.put_bytes("x", vec![2]).unwrap();
+    assert_eq!(typed.clone().get_bytes("x").unwrap(), Some(vec![2]));
+    typed.clear_cache();
+    other.remove("x").unwrap();
+    assert!(!typed.contains_key("x").unwrap());
+}

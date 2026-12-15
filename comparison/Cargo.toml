@@ -1,0 +1,10 @@
+[package]
+name = "injekt-comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+injekt2 = { path = ".." }
+redb = "=5.0.1"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
