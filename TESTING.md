@@ -56,3 +56,21 @@ Do not run all ignored tests indiscriminately: the legacy reliability_worker is 
 The regression workflow tests stable Rust and the declared minimum Rust 1.89.0. It runs both debug and release profiles and checks formatting.
 
 Finite tests cannot prove correctness for every possible input or interleaving. The deterministic fuzz corpus is not a substitute for ongoing coverage-guided fuzzing. The mutation tests exhaust all single-bit flips of the specific fixtures, not every possible multi-bit corruption of all file sizes. Fault injection covers the writer interface, and the existing suite exercises process termination; it does not simulate every hardware power-loss or filesystem failure. No line/branch coverage percentage is claimed. Performance varies by machine; benchmarks are not timing gates in CI.
+
+## 1.3 through 2.0
+
+- tests/database_api.rs checks reusable lookup indexes across writers, clones,
+  duplicate keys, range ordering, checkpoints and typed value replacement.
+- tests/journal.rs tests cuts at every byte of a batch, complete frame corruption,
+  compatibility, concurrent writers, streaming checkpoints, resource limits,
+  cache retention, inspection and repair. The journal unit test injects
+  short writes throughout a frame.
+- tests/paged.rs covers page sizes, cache eviction, randomized operations
+  against BTreeMap, multilevel tree splits and collapse, allocation reuse,
+  overflow chains, read-only and failed writes, mixed batches, migration,
+  root-slot damage and forced termination of a writer subprocess.
+- Run the [separate comparison](comparison/README.md) with current stable
+  Rust. This optional package uses SQLite and redb outside the library.
+
+A writer process being killed leaves the OS and drive running. The suite
+does not prove that storage honors barriers under sudden hardware power loss.

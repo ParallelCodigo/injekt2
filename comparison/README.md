@@ -23,3 +23,7 @@ drop the OS file cache. Live file sizes include sidecars, not physical SSD write
 Compare repeated runs on the same machine and filesystem. No timing is a CI gate.
 
 Use ENGINE=journal for the IJ31 typed append path. It uses the same text payloads and synced commit boundaries.
+
+Use ENGINE=paged for the INJ4 engine with its default 8 MiB cache. The
+same program runs all five clients when ENGINE is unset. See the
+[100,000-row run](RESULTS.md) for a worked comparison.

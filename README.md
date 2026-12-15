@@ -1,27 +1,22 @@
 # injekt2
 
-**1.5.0 · Journal recovery and resource controls**
+A dependency-free embedded key-value store for Rust 1.89 and later.
 
-The IJ31 engine adds full inspection, explicit torn-tail repair, three append durability settings, an index retention budget, streaming iteration and streaming checkpoints. See the [journal guide](JOURNAL.md) for sync guarantees.
-
-**1.4.0 · Atomic typed journal**
-
-Use `JournalDatabase` for incremental text and binary updates, atomic mixed batches and explicit checkpoints. The opt-in IJ31 format has unique keys. [Migration and recovery](JOURNAL.md) explains how to copy existing data.
-
-**1.3.0 · Reusable read indexes**
-
-Text handles now share validated key offsets across repeated reads and seek directly to matching values. Typed handles cache first matches, including binary values. Use `clear_cache()` to release retained data. The [standalone comparison](comparison/README.md) runs identical workloads against injekt2, SQLite and redb.
+**New in 2.0** — [PagedDatabase](PAGED.md) keeps an ordered B+ tree on disk.
+Choose [JournalDatabase](JOURNAL.md) for append-heavy workloads. Existing
+INJ2 and INJ3 APIs keep their original formats. Migration is an explicit
+copy into a new file. See the [engine selection guide](PAGED.md#choosing-an-engine),
+[release history](CHANGELOG.md) and [comparison runner](comparison/README.md).
 
 Based on [Occsy/inject](https://github.com/Occsy/inject), originally released under MIT.
-
-An embedded, file-based key-value store for Rust. Requires Rust 1.89 or later.
-
-Data is stored in `.dat` files using a compact binary format: each entry is encoded as a 4-byte little-endian key length, the key bytes, a 4-byte little-endian value length, and the value bytes. Single-key writes append a checksummed record and sync it to storage. Injekt checkpoints edit history automatically, and `write_all()` can force a checkpoint.
 
 ---
 
 ## Features
 
+- Persistent B+ trees, checksummed copy-on-write pages, bounded page caching and key-ordered range scans in INJ4
+- Incremental typed journal batches, streaming checkpoints and configurable append durability in IJ31
+- Reusable read indexes in the INJ2 and INJ3 APIs
 - Checksummed snapshots and append records, with recovery of incomplete trailing records
 - Coordinated access from multiple cooperating processes on a local filesystem
 - Synced single-key commits and atomic snapshot transactions
@@ -36,7 +31,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "1.5.0"
+injekt2 = "2.0.0"
 ```
 
 See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v1.2.0/STRUCTS.md) for 1.2.0 examples covering bulk operations, conditional writes, cached reads and borrowed data.
@@ -73,7 +68,22 @@ See the [desktop guide](https://github.com/ParallelCodigo/injekt-admin#readme) f
 
 ---
 
-## Quick Start
+## Quick start with INJ4
+
+```rust
+use injekt2::database::{PagedDatabase, Result, Value};
+
+fn main() -> Result<()> {
+    let db = PagedDatabase::open("app.inj4")?;
+    db.put("theme", Value::Text("dark".into()))?;
+    assert_eq!(db.get("theme")?, Some(Value::Text("dark".into())));
+    Ok(())
+}
+```
+
+See [INJ4 configuration, migration and recovery](PAGED.md) for API examples and limits.
+
+## Legacy Instance quick start
 
 ```rust
 use injekt2::shard::Instance;
@@ -101,7 +111,7 @@ fn main() {
 
 ### `Instance`
 
-The main entry point for all database operations.
+The original cached text interface.
 
 | Method | Description |
 |--------|-------------|
@@ -295,7 +305,7 @@ match db.write_pair() {
 
 ---
 
-## File Format
+## Legacy INJ2 file format
 
 Each `.dat` file stores records in a binary length-prefixed format. For every key-value pair, the following bytes are written in order:
 
@@ -364,7 +374,7 @@ A 16,688,000-byte payload stayed on the streaming path (65.990 vs. 66.175 ms).
 These microbenchmarks compare alternative paths, not overall application
 speed guarantees.
 
-## Reliability and limits
+## INJ2 reliability and limits
 
 - Single-key operations execute under a database lock and sync before returning
   success. An exclusive lock also covers snapshot transactions and checkpoints.

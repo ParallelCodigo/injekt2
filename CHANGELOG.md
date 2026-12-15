@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - 2026-12-15
+
+Use [PagedDatabase](PAGED.md) for indexed disk reads, ordered ranges, checksummed copy-on-write pages and atomic batches. INJ4 is a new opt-in format. Older APIs continue to read their original files.
+
+
 ## [1.5.0] - 2026-12-15
 
 The journal publisher now uses the same platform-specific directory sync handling as INJ2 and INJ3.

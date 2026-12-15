@@ -1,4 +1,9 @@
-//! # injekt
+//! # injekt2
+//!
+//! See [database::PagedDatabase] for the INJ4 B+ tree and
+//! [database::JournalDatabase] for the IJ31 typed journal.
+//!
+//! ## Legacy INJ2 access
 //!
 //! A simple file-based key-value database library.
 //!

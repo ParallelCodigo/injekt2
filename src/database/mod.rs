@@ -5,6 +5,8 @@ mod config;
 mod journal;
 pub use journal::{Durability, JournalDatabase, JournalEdit, JournalReport};
 mod operations;
+mod paged;
+pub use paged::{PageEdit, PageReport, PagedDatabase, PagedOptions};
 mod scan;
 mod typed;
 use crate::{reliability, shard::TErrors, storage};
