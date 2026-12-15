@@ -282,6 +282,7 @@ fn publish(path: &Path, rows: &Changes, l: &Limits, new: bool) -> Result<()> {
                     ioerr("link journal", path, e)
                 }
             })?;
+            #[cfg(unix)]
             reliability::sync_parent(path).map_err(|e| ioerr("sync directory", path, e))?;
         } else {
             reliability::publish(&temp, path).map_err(|e| ioerr("replace journal", path, e))?
