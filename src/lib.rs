@@ -1,20 +1,24 @@
-//! # injekt2
+//! A local key-value store for Rust. Save text or raw bytes in a file and look them
+//! up by name. A new application can start with [`database::PagedDatabase`].
+//! For an existing file, use the [format guide](database) to choose its reader.
 //!
-//! See [database::PagedDatabase] for the INJ4 B+ tree and
-//! [database::JournalDatabase] for the IJ31 typed journal.
+#![doc = include_str!("../QUICKSTART.md")]
 //!
-//! ## Legacy INJ2 access
+//! ## Other ways to work with data
 //!
-//! A simple file-based key-value database library.
+//! - [`database::JournalDatabase`] appends groups of edits to a typed journal.
+//! - [`database::TypedDatabase`] stores an ordered snapshot with typed values.
+//! - [`database::Database`] provides configurable text storage for INJ2 files.
+//! - [`local::LocalFile`] and [`local::Blob`] let you work in memory.
 //!
-//! Data is stored in `.dat` files in a compact binary format: each entry is written as
-//! a 4-byte little-endian key length, the key bytes, a 4-byte little-endian value length,
-//! and the value bytes. Single-key changes append a record instead of rewriting the file.
-//! Writers coordinate using a local lock file and sync each commit to storage.
+//! ## Using an existing INJ2 file with [`shard::Instance`]
+//!
+//! `Instance` keeps rows in memory. Call `read_data` to refresh the cache.
+//! Single-key changes normally append a record. Cooperating writers use a lock file.
 //! Use [`shard::Instance::write_all`] to force a checkpoint, or
 //! [`shard::Instance::export_legacy`] for an older Injekt reader.
 //!
-//! ## Quick start
+//! Here is how the original active-key interface inserts, updates and deletes a pair.
 //!
 //! ```no_run
 //! use injekt2::shard::Instance;
@@ -35,6 +39,11 @@ mod pairs;
 mod reliability;
 mod storage;
 
+/// Cached INJ2 access and optional operation logs.
+///
+/// Start with [`shard::Instance::open`] to load existing rows. Use `get` and `put` for one
+/// key at a time. If you stage several edits with `stage_put`, call `write_all` to save
+/// them or `discard_pending` to load the disk version again.
 pub mod shard {
     mod instance;
     mod logger;
@@ -44,7 +53,7 @@ pub mod shard {
         storage::{self, Change},
     };
 
-    /// All possible errors that can occur during database operations.
+    /// Errors reported by the cached INJ2 interface and its in-memory helpers.
     ///
     /// Fallible operations return a `Result` with this error type.
     ///
@@ -153,11 +162,12 @@ pub mod shard {
         Updated,
     }
 
-    /// Tracks every key-value operation performed during a session.
+    /// In-memory lists of operations grouped by action for the current session.
     ///
     /// Each label of operation (read, added, deleted, updated) is stored in
     /// its own `Vec<(String, String)>`. The logger is embedded inside [`Instance`]
-    /// and is updated automatically when `log` is set to `true`.
+    /// and receives logged writes when logging is enabled. Record reads explicitly
+    /// with [`Self::add_read`]. The log is separate from the on-disk journal.
     ///
     /// # Example
     ///
@@ -338,11 +348,11 @@ pub mod shard {
         }
     }
 
-    /// The main interface for interacting with the key-value database.
+    /// A cached view of an INJ2 text database.
     ///
     /// `Instance` wraps a [`KnownFile`] and exposes high-level operations such as
     /// writing, reading, updating, and deleting key-value pairs. It also embeds a
-    /// [`Logger`] that tracks every operation when `log` is enabled.
+    /// [`Logger`] for optional write logging and explicitly recorded reads.
     ///
     /// # Example
     ///
@@ -359,7 +369,11 @@ pub mod shard {
         value: String,
         log: bool,
         logger: Logger,
+        // A new handle knows its path before it knows the file contents. A stale cache must
+        // be refreshed before it can be used for a committed write.
         content_stale: bool,
+        // Staged edits belong to the caller. Refreshing over them would silently discard
+        // work, so a changed file is reported as a conflict.
         snapshot_pending: bool,
     }
 
@@ -399,6 +413,10 @@ pub mod shard {
         ///
         /// The file is created on disk if it does not already exist. If it already
         /// exists it is left untouched. Logging is enabled by default.
+        ///
+        /// Use [`Self::open`] to load rows immediately. `init` starts with an empty cache
+        /// until a refresh, so [`Self::get_cached_value`] can miss a key that is already on
+        /// disk.
         ///
         /// # Errors
         ///
@@ -587,7 +605,7 @@ pub mod shard {
         }
 
         /// Return the first cached value matching a key in expected constant time.
-        /// Does not refresh from disk; call read_data first when needed.
+        /// This skips the disk refresh. Use [`Self::get`] when another writer may have committed.
         pub fn get_cached_value(&self, key: &str) -> Option<&str> {
             self.file
                 .find_index(key)
@@ -713,8 +731,9 @@ pub mod shard {
 
         /// Enables or disables automatic logging of database operations.
         ///
-        /// When `log` is `true`, every `write_pair`, `delete_pair`, and
-        /// `update_pair` call records the operation in the internal [`Logger`].
+        /// When enabled, the internal [`Logger`] receives entries for writes.
+        /// For example, `write_pair` logs an insertion but skips a duplicate key.
+        /// Record reads separately with [`Logger::add_read`].
         ///
         /// # Example
         ///
@@ -851,6 +870,8 @@ pub mod shard {
         pub fn write_pair(&mut self) -> Result<(), TErrors> {
             let _lock = self.file.lock(true)?;
             self.refresh_locked()?;
+            // The legacy write_pair operation inserts only. Use update_pair to overwrite
+            // the active key, or put to pass the key and value directly.
             if self.search_vec() {
                 return Ok(());
             }
@@ -869,7 +890,7 @@ pub mod shard {
         ///
         /// Refreshes the cached view when another cooperating instance commits.
         /// Replays only new native journal frames when the generation is unchanged.
-        /// Use verify_and_refresh for a complete checksum scan of cached disk bytes.
+        /// Use [`Self::verify_and_refresh`] for a complete checksum scan of cached disk bytes.
         /// If staged memory edits would hide a newer disk version, returns
         /// [`TErrors::SnapshotConflict`] without discarding those edits.
         ///
@@ -907,6 +928,8 @@ pub mod shard {
                 }
                 return Ok(());
             }
+            // A longer file with the same snapshot may only need the appended records. If
+            // that cannot be established, rebuild the cache from the beginning.
             if self.content_stale || stamp != self.file.stamp {
                 if self.content_stale || !self.file.try_replay_tail(stamp)? {
                     self.file.reload(stamp)?;
@@ -1057,12 +1080,17 @@ pub mod shard {
         /// The callback runs under the exclusive file lock. If it returns an error
         /// or panics, no snapshot is published. Do not call another Injekt operation
         /// on the same file from inside the callback.
+        ///
+        /// A successful callback returns the value you receive after publication. Use the
+        /// `rows` argument for all edits so they are saved as a group.
         pub fn transaction<T>(
             &mut self,
             edit: impl FnOnce(&mut Vec<(String, String)>) -> Result<T, TErrors>,
         ) -> Result<T, TErrors> {
             let _lock = self.file.lock(true)?;
             self.refresh_locked()?;
+            // Give the callback a copy. Its edits must stay out of the live cache until the
+            // complete snapshot has been written successfully.
             let mut next = KnownFile::new(self.file.get_path());
             next.set_contents(self.file.content.clone());
             let value = edit(&mut next.content)?;
@@ -1085,6 +1113,10 @@ pub mod shard {
     }
 }
 
+/// The in-memory path, row buffer and lookup index used by [`shard::Instance`].
+///
+/// [`file_manip::KnownFile::new`] records a path without opening it. Editing its rows only
+/// updates memory. Use an `Instance` for reading or writing the database on disk.
 pub mod file_manip {
     mod entries;
 
@@ -1102,8 +1134,8 @@ pub mod file_manip {
     /// Low-level file handle that stores a path, and the parsed in-memory content
     /// of a `.dat` database file.
     ///
-    /// All persistence operations (create, read, update, delete) are methods on
-    /// this struct. Higher-level logic lives in [`crate::shard::Instance`].
+    /// Public row edits update the buffer. Use [`crate::shard::Instance`] to
+    /// coordinate disk access and publish changes.
     ///
     /// # Example
     ///
@@ -1118,6 +1150,8 @@ pub mod file_manip {
         pub(crate) path: String,
         pub(crate) content: Vec<(String, String)>,
         index: std::collections::HashMap<String, usize>,
+        // disk_len includes an incomplete append, valid_len stops at the last good record,
+        // and base_len marks where the journal begins.
         disk_len: u64,
         valid_len: u64,
         base_len: u64,
@@ -1129,6 +1163,8 @@ pub mod file_manip {
             self.index.clear();
             self.index.reserve(self.content.len());
             for (i, (key, _)) in self.content.iter().enumerate() {
+                // Keep the first position for lookup. Later duplicates still live in
+                // content and remain visible during ordered iteration.
                 if !self.index.contains_key(key) {
                     self.index.insert(key.clone(), i);
                 }
@@ -1297,8 +1333,8 @@ pub mod file_manip {
         /// - 4 bytes (u32, little-endian): byte length of the value
         /// - M bytes: value encoded as UTF-8
         ///
-        /// The `.tmp` file is created fresh (or truncated if it already exists) so that
-        /// a crash mid-write leaves the original `.dat` intact.
+        /// The writer requires a new temporary path. An existing file is never
+        /// truncated, and the destination is replaced only after a successful sync.
         ///
         /// # Errors
         ///
@@ -1376,6 +1412,8 @@ pub mod file_manip {
             change: Change<'_>,
             snapshot: bool,
         ) -> Result<(), TErrors> {
+            // A staged buffer can contain many edits. A single journal entry would describe
+            // only the last one, so save the entire buffer in that case.
             if snapshot || self.base_len == 0 {
                 let mut updated = Self::new(&self.path);
                 updated.set_contents(self.content.clone());
@@ -1386,6 +1424,8 @@ pub mod file_manip {
                 if self.stamp.is_none() {
                     self.create_file()?;
                 }
+                // Sync the append before changing the cache. If writing fails, callers must
+                // never see a new value merely because it was requested.
                 self.append_change(&change)?;
                 self.apply_indexed(change);
                 self.stamp = self.current_stamp().ok().flatten();
@@ -1403,6 +1443,8 @@ pub mod file_manip {
             if actual != self.disk_len {
                 return Err(TErrors::SnapshotConflict);
             }
+            // Discard only the incomplete suffix identified during replay. Starting a new
+            // frame after those bytes would make it unreadable.
             if self.valid_len != actual {
                 file.set_len(self.valid_len)
                     .map_err(|_| TErrors::WriteBytesError)?;
@@ -1475,6 +1517,8 @@ pub mod file_manip {
             &self.path
         }
 
+        /// Borrow the stored path as a [`Path`] so you can call methods such as
+        /// `file_name()` without allocating a new string.
         pub fn get_path_path(&self) -> &Path {
             std::path::Path::new(self.get_path())
         }
@@ -1547,6 +1591,8 @@ pub mod file_manip {
             self.content.push((key, value));
         }
 
+        /// Copy all supplied pairs to the end of the in-memory buffer in order. Duplicate
+        /// keys are preserved and the first match stays indexed. No file is written.
         pub fn extend_contents(&mut self, content: &[(String, String)]) {
             for (k, v) in content {
                 self.append_contents(k.clone(), v.clone());
@@ -1613,6 +1659,10 @@ pub mod file_manip {
 }
 
 /// In-memory files, collections, and borrowed views of their key-value pairs.
+///
+/// A [`local::LocalFile`] owns its strings. A [`local::Blob`] borrows slices of existing
+/// rows, so its source files must stay alive while the view is in use. Use
+/// [`local::Blob::to_local_file`] when you need an independent copy.
 pub mod local {
     mod blobs;
     mod files;
@@ -1623,43 +1673,71 @@ pub mod local {
 
     /// A labeled collection of owned in-memory files.
     pub struct LocalFileCollection {
+        /// A name for the whole collection, such as `"settings"`.
         pub label: String,
+        /// Files in insertion order. Several files may share a title.
         pub files: Vec<LocalFile>,
     }
 
     impl LocalFileCollection {
+        /// Rename the group in memory without changing any file titles.
         pub fn set_label(&mut self, label: String) {
             self.label = label
         }
 
+        /// Replace the entire file list by taking ownership of `files`. The label stays the
+        /// same.
         pub fn set_files(&mut self, files: Vec<LocalFile>) {
             self.files = files
         }
 
+        /// Borrow the group label without copying the string.
         pub fn get_label(&self) -> &str {
             &self.label
         }
 
+        /// Borrow the ordered file list. An empty collection returns an empty slice.
         pub fn get_files(&self) -> &[LocalFile] {
             &self.files
         }
 
+        /// Move one file to the end of the group, even if its title already exists.
         pub fn append_files(&mut self, file: LocalFile) {
             self.files.push(file);
         }
 
+        /// Clone each supplied file and append the copies. The caller keeps the originals.
         pub fn extend_files(&mut self, files: &[LocalFile]) {
             self.files.extend_from_slice(files);
         }
     }
 
     /// An owned, named set of key-value pairs held in memory.
+    ///
+    /// The title is a label. Creating a `LocalFile` never opens a path. Use
+    /// [`Self::from_instance`] to copy a refreshed database view.
+    ///
+    /// ```rust
+    /// use injekt2::local::LocalFile;
+    /// let mut notes = LocalFile::from_entries("notes", [("tag", "red"), ("tag", "blue")]);
+    /// assert_eq!(notes.get("tag"), Some("red"));
+    /// notes.update_content(("tag".into(), "green".into()));
+    /// assert_eq!(notes.len(), 1); // Both old tags were replaced.
+    /// ```
     #[derive(Clone)]
     pub struct LocalFile {
+        /// Name used to find the file in a [`LocalFileCollection`].
         pub title: String,
+        /// Owned key-value pairs, preserving row order and repeated keys.
         pub content: Vec<(String, String)>,
     }
 
+    /// Consume an instance and copy its current cache without refreshing from disk.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the instance path has no usable filename. Use [`LocalFile::from_instance`]
+    /// to refresh and handle errors explicitly.
     impl From<Instance> for LocalFile {
         fn from(value: Instance) -> Self
         where
@@ -1676,34 +1754,43 @@ pub mod local {
     }
 
     impl LocalFile {
+        /// Borrow the title without copying it.
         pub fn get_title(&self) -> &str {
             &self.title
         }
 
+        /// Borrow every pair in order. Use [`Self::get`] for a single key.
         pub fn get_content(&self) -> &[(String, String)] {
             &self.content
         }
 
+        /// Change only the in-memory title. This does not rename anything on disk.
         pub fn set_title(&mut self, title: String) {
             self.title = title
         }
 
+        /// Replace all rows with copies of `content`, leaving the caller’s slice unchanged.
         pub fn set_content(&mut self, content: &[(String, String)]) {
             self.content = content.to_vec()
         }
 
+        /// Move one pair to the end, preserving any earlier rows with the same key.
         pub fn append_content(&mut self, pair: (String, String)) {
             self.content.push(pair);
         }
 
+        /// Append copies of all supplied pairs in slice order.
         pub fn extend_content(&mut self, pairs: &[(String, String)]) {
             self.content.extend_from_slice(pairs);
         }
 
+        /// Remove every row with this exact key. Other rows keep their relative order.
         pub fn delete_content(&mut self, key: String) {
             self.content.retain(|(x, _)| *x != key);
         }
 
+        /// Remove every match and append `pair` at the end. For an in-place update that
+        /// preserves later duplicates, use [`Self::put`].
         pub fn update_content(&mut self, pair: (String, String)) {
             self.content.retain(|(key, _)| pair.0 != *key);
             self.append_content(pair);
@@ -1719,6 +1806,8 @@ pub mod local {
             (local_data, instance_data)
         }
         /// Appends locally, then attempts to write the pair through the instance.
+        /// The two steps are independent. A disk failure leaves the local addition in
+        /// place, and an existing key can cause the instance to skip the insert.
         pub fn dual_write(
             &mut self,
             mut instance: Instance,
@@ -1731,6 +1820,7 @@ pub mod local {
             Ok(())
         }
         /// Removes matching local pairs, then deletes the key on disk.
+        /// The local removal stays in effect even if the disk operation returns an error.
         pub fn dual_delete(
             &mut self,
             mut instance: Instance,
@@ -1743,6 +1833,8 @@ pub mod local {
             Ok(())
         }
         /// Updates local contents, then updates the existing in-memory and on-disk pair.
+        /// The local change happens first. If the instance cache lacks the key, this
+        /// returns [`TErrors::IndexError`] with the local change still in place.
         pub fn dual_update(
             &mut self,
             mut instance: Instance,
@@ -1908,6 +2000,9 @@ pub mod local {
             Self {
                 label: collection.get_label().to_owned(),
                 title: title.into(),
+                // Each slice points into a source file. Only the vector of references is
+                // new, so even a large collection can be viewed without copying all its
+                // strings.
                 content: collection
                     .get_files()
                     .iter()
@@ -2005,6 +2100,8 @@ pub mod local {
         }
 
         fn content_index(&self, title: &str) -> Option<usize> {
+            // A slice has no separate title field. Its first key is the lookup name, which
+            // is why an empty slice never matches.
             self.content
                 .iter()
                 .position(|slice| slice.first().is_some_and(|(key, _)| key == title))

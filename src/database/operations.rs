@@ -6,7 +6,9 @@ use std::borrow::Borrow;
 
 /// A failed condition must not rewrite the snapshot or discard the journal.
 pub(super) enum Snapshot<T> {
+    /// Return the callback result without replacing the file.
     Keep(T),
+    /// Write the edited rows first, then return the callback result.
     Publish(T),
 }
 
@@ -18,6 +20,8 @@ fn compare_exchange<V: PartialEq + Borrow<Q>, Q: ?Sized + PartialEq>(
 ) -> Snapshot<bool> {
     match rows.iter_mut().find(|(k, _)| k == key) {
         Some((_, current)) if Some(V::borrow(current)) == expected => {
+            // The result reports whether the comparison matched. An identical replacement
+            // is a success even though there is nothing to publish.
             if *current == new {
                 return Snapshot::Keep(true);
             }
@@ -158,6 +162,19 @@ impl Database {
     /// Atomically set the first value if it equals `expected`, or insert if
     /// `expected` is `None` and the key is absent. Returns whether it matched.
     /// A mismatch or identical replacement leaves the file byte-for-byte unchanged.
+    ///
+    /// A useful case is claiming a key only if nobody has set it yet. The check and write
+    /// run under the same lock, so another writer cannot slip between them.
+    ///
+    /// ```no_run
+    /// use injekt2::database::{Database, Result};
+    /// # fn main() -> Result<()> {
+    /// let db = Database::open("jobs.dat")?;
+    /// if db.compare_exchange("job/42", None, "running")? {
+    ///     println!("Claimed job 42");
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub fn compare_exchange(
         &self,
         key: &str,
@@ -269,6 +286,8 @@ impl TypedDatabase {
     }
 
     /// Read text, distinguishing missing keys from binary values.
+    /// An absent key returns `Ok(None)`. A stored binary value returns
+    /// [`Error::TypeMismatch`], even if its bytes happen to form valid UTF-8.
     pub fn get_text(&self, key: &str) -> Result<Option<String>> {
         match self.get(key)? {
             Some(Value::Text(s)) => Ok(Some(s)),
@@ -281,6 +300,8 @@ impl TypedDatabase {
     }
 
     /// Read raw bytes without ever interpreting a text string as binary.
+    /// An absent key returns `Ok(None)`. A stored text value returns
+    /// [`Error::TypeMismatch`]. Use [`Self::get`] when either kind is acceptable.
     pub fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.get(key)? {
             Some(Value::Binary(b)) => Ok(Some(b)),
@@ -378,6 +399,8 @@ impl TypedDatabase {
     ) -> Result<()> {
         let limits = &self.options().limits;
         self.transaction(|rows| {
+            // Move the private snapshot into the batch index without cloning each value. If
+            // an edit fails, the transaction drops this working copy.
             let mut state = BatchState::new(std::mem::take(rows));
             for (i, edit) in edits.into_iter().enumerate() {
                 limit("batch edits", i as u64 + 1, limits.max_batch_edits)?;

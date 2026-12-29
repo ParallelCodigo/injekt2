@@ -10,6 +10,8 @@ pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Choose a temporary name beside the target so publication stays on one filesystem.
+/// Callers still use create-new mode to handle a name collision safely.
 pub(crate) fn temporary(path: &Path) -> PathBuf {
     use std::hash::{BuildHasher, RandomState};
     let rng = RandomState::new();
@@ -22,6 +24,8 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Resolve aliases before choosing a lock path. For a new database, resolve the existing
+/// parent and append the requested filename.
 pub(crate) fn canonical_database(path: &Path) -> io::Result<PathBuf> {
     match path.canonicalize() {
         Ok(path) => Ok(path),
@@ -39,6 +43,8 @@ pub(crate) fn canonical_database(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Hold the returned file until the operation is finished. Dropping that handle releases
+/// its lock even when the caller returns early through `?`.
 pub(crate) fn lock(path: &Path, exclusive: bool) -> io::Result<File> {
     let canonical = canonical_database(path)?;
     let file = OpenOptions::new()
@@ -57,6 +63,8 @@ pub(crate) fn lock(path: &Path, exclusive: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// A quick way to notice file changes between operations. It helps decide whether to reuse
+/// a cache. Full validation still requires reading the records.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub(crate) len: u64,
@@ -108,6 +116,8 @@ pub(crate) fn publish(temp: &Path, path: &Path) -> io::Result<()> {
 
     fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
         let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        // Windows expects a zero-terminated path. An embedded zero would make the OS use
+        // only the portion before it, potentially selecting a different file.
         if wide.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
         }
@@ -138,6 +148,8 @@ pub(crate) fn publish(temp: &Path, path: &Path) -> io::Result<()> {
         if !retryable_publication_error(&error) || remaining.is_zero() {
             return Err(error);
         }
+        // A sharing conflict can clear as soon as another program closes the file. Back off
+        // between attempts and keep the original time budget.
         std::thread::sleep(delay.min(remaining));
         delay = (delay * 2).min(MAX_DELAY);
     }
@@ -146,6 +158,8 @@ pub(crate) fn publish(temp: &Path, path: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 pub(crate) fn publish(temp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(temp, path)?;
+    // Syncing the temporary file protects its contents. The directory also changed when the
+    // new name became visible, so request a separate sync for that change.
     sync_parent(path)
 }
 

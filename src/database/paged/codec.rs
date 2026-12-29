@@ -16,6 +16,8 @@ fn u64at(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 fn seal(b: &mut [u8]) {
+    // The last four bytes hold the checksum of everything before them, including padding.
+    // The checksum cannot include itself.
     let n = b.len() - 4;
     let crc = storage::checksum(&b[..n]);
     b[n..].copy_from_slice(&crc.to_le_bytes());
@@ -24,6 +26,8 @@ fn valid(b: &[u8]) -> bool {
     let n = b.len() - 4;
     storage::checksum(&b[..n]) == u32at(&b[n..])
 }
+/// The instructions for finding one committed tree. Two copies live at the start of the
+/// file. Each has its own generation number and checksum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Meta {
     pub size: usize,
@@ -103,6 +107,8 @@ impl Meta {
         }
         Some(m)
     }
+    /// Read both root slots under the lock. Return the chosen metadata and the slot that
+    /// must be preserved while the next version is written.
     pub fn read(
         f: &mut File,
         path: &Path,
@@ -125,6 +131,8 @@ impl Meta {
         }
         let a = Self::decode(&b[..SLOT]);
         let z = Self::decode(&b[SLOT..]);
+        // A torn slot may be unusable. If both decode, check that they describe the same
+        // file before comparing their commit numbers.
         let m = match (a, z) {
             (None, None) => return Err(bad(0, "no valid INJ4 slot")),
             (Some(x), None) | (None, Some(x)) => x,
@@ -136,6 +144,8 @@ impl Meta {
                 if x.generation >= y.generation { x } else { y }
             }
         };
+        // A file can extend beyond the selected commit after an interrupted write. Only a
+        // file shorter than the committed extent is truncated.
         if m.bytes() > len {
             return Err(bad(len, "truncated INJ4 pages"));
         }
@@ -153,6 +163,8 @@ impl Meta {
     pub fn bytes(&self) -> u64 {
         DATA + self.pages * self.size as u64
     }
+    /// Convert a one-based page ID to a byte position. Page 1 starts immediately after the
+    /// two root slots. Zero is reserved for a missing link.
     pub fn offset(&self, id: u64) -> Result<u64> {
         if id == 0 || id > self.pages {
             return Err(bad(0, "page id out of range"));
@@ -163,12 +175,15 @@ impl Meta {
         self.size / 4 - 32
     }
     pub fn chunk(&self) -> usize {
+        // Each overflow page also needs eight bytes for the link to the next chunk.
         self.size - OVERHEAD - 8
     }
     pub fn inline(&self) -> usize {
         self.size / 8
     }
 }
+/// A leaf value. Small values live in `inline`. Larger ones store the ID of the first
+/// overflow page in `head` and keep the full byte length in `len`.
 #[derive(Clone, Debug)]
 pub(super) struct Cell {
     pub kind: u8,
@@ -177,11 +192,16 @@ pub(super) struct Cell {
     pub inline: Vec<u8>,
 }
 pub(super) type Links = Vec<(String, u64)>;
+/// The four page layouts. The tag in the encoded header determines which layout to read.
 #[derive(Clone, Debug)]
 pub(super) enum Node {
+    /// Sorted keys paired with their stored values.
     Leaf(Vec<(String, Cell)>),
+    /// Sorted maximum keys paired with the corresponding child IDs.
     Branch(Links),
+    /// Next overflow page ID and this chunk of a large value.
     Blob(u64, Vec<u8>),
+    /// Next list page ID and a group of reusable page IDs.
     Free(u64, Vec<u64>),
 }
 pub(super) trait Item {
@@ -207,6 +227,8 @@ fn key(out: &mut Vec<u8>, k: &str) {
 fn num(out: &mut Vec<u8>, n: u64) {
     out.extend_from_slice(&n.to_le_bytes())
 }
+/// A shrinking slice of unread page data. `off` tracks the corresponding file position for
+/// error messages.
 struct Cursor<'a> {
     b: &'a [u8],
     off: u64,
@@ -289,6 +311,8 @@ impl Node {
     }
     pub fn decode(m: &Meta, id: u64, b: &[u8]) -> Result<Self> {
         let off = m.offset(id)?;
+        // An unchanged subtree can legitimately come from an older generation. A page from
+        // a later one cannot belong to this root.
         if !valid(b) || u64at(&b[8..]) != id || u64at(&b[16..]) > m.generation {
             return Err(bad(off, "bad page checksum, identity or generation"));
         }
@@ -297,6 +321,8 @@ impl Node {
         if n == 0 || !(OVERHEAD - 4..=m.size - 4).contains(&end) {
             return Err(bad(off, "invalid page header"));
         }
+        // Leave out both the fixed header and unused padding. All subsequent reads are
+        // bounded by the encoded payload length.
         let mut c = Cursor {
             b: &b[OVERHEAD - 4..end],
             off: off + OVERHEAD as u64 - 4,
@@ -309,6 +335,9 @@ impl Node {
                     let kind = c.take(1)?[0];
                     let len = u32at(c.take(4)?);
                     let head = c.id(m, true)?;
+                    // The size determines whether a value must be inline. A conflicting
+                    // pointer would make the reader interpret the following bytes in the
+                    // wrong layout.
                     if kind > 1 || (head == 0) != (len as usize <= m.inline()) {
                         return Err(bad(off, "invalid value pointer"));
                     }
@@ -353,6 +382,8 @@ impl Node {
             }
             _ => return Err(bad(off, "invalid page type")),
         };
+        // Even with a valid checksum, a wrong item count can leave unparsed bytes. Require
+        // the declared count and payload length to agree.
         if !c.b.is_empty() {
             return Err(bad(off, "trailing page payload"));
         }

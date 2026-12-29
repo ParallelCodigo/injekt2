@@ -4,6 +4,8 @@
 use super::*;
 use std::collections::HashSet;
 const MAX_DEPTH: usize = 64;
+/// Find a cut where both halves fit on a page. Return `None` if no split is needed. The
+/// closest balance is measured in encoded bytes because keys and values vary in size.
 fn split<T: Item>(rows: &[(String, T)], size: usize) -> Result<Option<usize>> {
     let cap = size - OVERHEAD;
     let total = rows.iter().map(weight).sum::<usize>();
@@ -22,6 +24,8 @@ fn split<T: Item>(rows: &[(String, T)], size: usize) -> Result<Option<usize>> {
     best.map(|(_, i)| Some(i))
         .ok_or(Error::InvalidConfig("page split cannot fit"))
 }
+/// Choose the first child whose maximum key can contain `key`. For maxima `"cat"` and
+/// `"fox"`, `"dog"` goes right. A new largest key also belongs in the last child.
 fn child(links: &Links, key: &str) -> usize {
     links
         .partition_point(|(k, _)| k.as_str() < key)
@@ -36,6 +40,8 @@ impl Tree<'_> {
         let len = bytes.len() as u32;
         let mut head = 0;
         if bytes.len() > self.m.inline() {
+            // Build the chain from the end. Each new page can point to the next one because
+            // that page already has an ID. Reading from head restores the original order.
             for chunk in bytes.chunks(self.m.chunk()).rev() {
                 head = self.save(0, Node::Blob(head, chunk.to_vec()))?;
             }
@@ -48,6 +54,8 @@ impl Tree<'_> {
             inline: bytes,
         })
     }
+    /// Walk the overflow pages without joining their bytes. Reading, deleting and
+    /// inspecting a large value all need the same chain and length checks.
     fn visit_blob(
         &mut self,
         cell: &Cell,
@@ -63,6 +71,8 @@ impl Tree<'_> {
             let Node::Blob(next, data) = page.as_ref() else {
                 return Err(bad(self.m.offset(id)?, "expected overflow page"));
             };
+            // A full chunk is required until the last page. Checking progress against the
+            // declared length also bounds the walk if a link points back into the chain.
             if data.len() != remaining.min(self.m.chunk()) {
                 return Err(bad(self.m.offset(id)?, "bad overflow length"));
             }
@@ -98,6 +108,8 @@ impl Tree<'_> {
         for _ in 0..MAX_DEPTH {
             match self.load(id)?.as_ref() {
                 Node::Leaf(rows) => {
+                    // Keys in a leaf are sorted. Only decode a value after finding an exact
+                    // match, since its bytes might occupy several more pages.
                     return match rows.binary_search_by(|x| x.0.as_str().cmp(key)) {
                         Ok(i) => self.value(&rows[i].1).map(Some),
                         Err(_) => Ok(None),
@@ -109,6 +121,8 @@ impl Tree<'_> {
         }
         Err(bad(0, "excessive tree depth"))
     }
+    /// Return the links that should replace one child in its parent. An empty page produces
+    /// no link, an ordinary save produces one, and a split produces two.
     fn save_rows<T: Item>(
         &mut self,
         id: u64,
@@ -130,6 +144,8 @@ impl Tree<'_> {
         }
         Ok(result)
     }
+    /// Follow a single search path down to a leaf. On the way back up, each parent records
+    /// the replacement links, including any changed maximum key.
     fn change(
         &mut self,
         id: u64,
@@ -150,6 +166,8 @@ impl Tree<'_> {
                 let mut rows = existing.clone();
                 match rows.binary_search_by(|x| x.0.cmp(&key)) {
                     Ok(i) => {
+                        // The old value may span extra pages. Record them for later reuse
+                        // before dropping the only reference to the chain.
                         self.visit_blob(&rows[i].1, |t, id, _| t.retire(id))?;
                         if let Some(v) = value {
                             rows[i].1 = self.store_cell(v)?
@@ -163,6 +181,8 @@ impl Tree<'_> {
                         }
                     }
                     Err(i) => {
+                        // A failed binary search gives the position where this key belongs.
+                        // Inserting here keeps later searches and ordered scans correct.
                         if let Some(v) = value {
                             rows.insert(i, (key, self.store_cell(v)?));
                             self.m.entries = add(self.m.entries, 1)?;
@@ -181,6 +201,8 @@ impl Tree<'_> {
                 let i = child(existing, &key);
                 let replacement = self.change(existing[i].1, key, value, depth + 1)?;
                 let mut links = existing.clone();
+                // One splice handles deletion, replacement and a split. Only this path
+                // changes, so untouched siblings keep their existing page IDs.
                 links.splice(i..=i, replacement);
                 self.save_rows(id, links, Node::Branch)
             }
@@ -197,11 +219,15 @@ impl Tree<'_> {
             )?
         }
         let links = self.change(self.m.root, key, value, 0)?;
+        // An empty result clears the tree. Two links mean the old root split, so one new
+        // branch becomes the parent of both halves.
         self.m.root = match links.len() {
             0 => 0,
             1 => links[0].1,
             _ => self.save(0, Node::Branch(links))?,
         };
+        // A branch with one child adds a lookup without making a choice. Only collapse it
+        // at the root so all leaves stay at the same depth.
         while self.m.root != 0 {
             let node = self.load(self.m.root)?;
             let Node::Branch(children) = node.as_ref() else {
@@ -234,12 +260,16 @@ impl Tree<'_> {
             Node::Leaf(rows) => {
                 let pos = rows.partition_point(|r| r.0.as_str() < start);
                 for (k, cell) in &rows[pos..] {
+                    // Check the upper bound before fetching a potentially large value.
+                    // Since the keys are sorted, the first nonmatch also ends the rest of
+                    // the walk.
                     if !matches(k) || !visitor(k, self.value(cell)?)? {
                         return Ok(false);
                     }
                 }
             }
             Node::Branch(links) => {
+                // Skip entire subtrees whose maximum falls below the requested lower bound.
                 let pos = links.partition_point(|r| r.0.as_str() < start);
                 for (_, child) in &links[pos..] {
                     if !self.walk(*child, start, depth + 1, visitor, matches)? {
@@ -251,6 +281,8 @@ impl Tree<'_> {
         }
         Ok(true)
     }
+    /// Account for every committed page exactly once. Pages can belong to the tree, a large
+    /// value, the free list itself, or the pool of reusable space.
     pub fn verify(&mut self) -> Result<PageReport> {
         let mut report = PageReport {
             page_size: self.m.size,
@@ -266,6 +298,8 @@ impl Tree<'_> {
         if report.entries != self.m.entries {
             return Err(bad(0, "incorrect row count"));
         }
+        // Reuse the same set here. If a live page also appears on the free list, mark()
+        // will reject it before a future writer can treat it as spare space.
         let mut id = self.m.free;
         while id != 0 {
             mark(&mut seen, id)?;
@@ -285,6 +319,8 @@ impl Tree<'_> {
         }
         Ok(report)
     }
+    /// Check one subtree and return its actual largest key so the parent can verify the
+    /// boundary it uses to route searches.
     fn audit(
         &mut self,
         id: u64,
@@ -299,6 +335,8 @@ impl Tree<'_> {
         mark(seen, id)?;
         match self.load(id)?.as_ref() {
             Node::Leaf(rows) => {
+                // The first leaf sets the expected depth. Every subsequent leaf must be
+                // reachable in the same number of levels.
                 if r.height != 0 && depth != r.height {
                     return Err(bad(0, "unbalanced tree"));
                 }

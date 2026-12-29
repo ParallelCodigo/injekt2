@@ -1,3 +1,5 @@
+//! Owned rows live here. To share a read-only view without copying the strings,
+//! borrow a file or group as a blob.
 use super::{Blob, Instance, LocalFile, LocalFileCollection, TErrors};
 use crate::{database::Rows, pairs};
 
@@ -30,6 +32,8 @@ impl LocalFile {
 
     /// Copy the refreshed view, including valid staged edits, without consuming the instance.
     /// Invalid filenames and refresh conflicts are returned to the caller.
+    /// If the instance still has unsaved rows, the copy includes those rows. Editing
+    /// the returned file does not update the original instance.
     pub fn from_instance(instance: &mut Instance) -> Result<Self, TErrors> {
         let title = instance.get_file_name()?;
         let content = instance.entries()?.to_vec();
@@ -225,10 +229,20 @@ impl LocalFileCollection {
 
     /// Visit borrowed pairs in file order, then row order.
     pub fn iter_pairs(&self) -> impl Iterator<Item = &(String, String)> {
+        // Each file supplies its own iterator. flat_map presents them as one stream of
+        // borrowed pairs without creating a second collection.
         self.iter().flat_map(LocalFile::iter)
     }
 
     /// View all files as one blob, borrowing one slice per file.
+    ///
+    /// ```rust
+    /// use injekt2::local::{LocalFile, LocalFileCollection};
+    /// let mut group = LocalFileCollection::new("recipes");
+    /// group.append_files(LocalFile::from_entries("soup", [("salt", "1 tsp")]));
+    /// let view = group.as_blob("ingredients");
+    /// assert_eq!(view.get("salt"), Some("1 tsp"));
+    /// ```
     pub fn as_blob(&self, title: impl Into<String>) -> Blob<'_> {
         Blob::from_collection(title, self)
     }

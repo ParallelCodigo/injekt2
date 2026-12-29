@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Decoded pages shared by clones. The tag identifies the committed file state they belong
+/// to. `order` tracks insertion order for eviction.
 #[derive(Default)]
 pub(super) struct Cache {
     pub tag: Option<Meta>,
@@ -19,6 +21,8 @@ impl Cache {
         if capacity == 0 {
             return None;
         }
+        // Only a new ID enters the queue. Updating a page in place must not create a second
+        // queue entry that could evict the same ID twice.
         if self.nodes.insert(id, node).is_none() {
             self.order.push_back(id);
             if self.order.len() > capacity {
@@ -29,15 +33,22 @@ impl Cache {
         None
     }
 }
+/// Working state for one locked operation. The metadata in `m` can move ahead of the
+/// published root while a writer prepares a batch.
 pub(super) struct Tree<'a> {
     pub path: &'a Path,
     pub file: File,
     pub m: Meta,
     pub opts: &'a PagedOptions,
     pub cache: &'a mut Cache,
+    /// IDs private to this batch. Updating them again cannot change the published tree.
     allocated: HashSet<u64>,
+    /// IDs no longer needed by the new tree. Keep the previous root usable if the
+    /// current write stops before the new root is published.
     retired: HashSet<u64>,
+    /// Reusable IDs taken from an earlier free list and still available to this batch.
     spare: Vec<u64>,
+    /// Cached pages whose newest contents still need to reach the file.
     dirty: HashSet<u64>,
 }
 impl<'a> Tree<'a> {
@@ -57,6 +68,8 @@ impl<'a> Tree<'a> {
         let (m, active) = Meta::read(&mut file, path, &mut cache.slots, saved)?;
         cache.active = active;
         limit("paged file bytes", m.bytes(), opts.max_file_bytes)?;
+        // A page ID can be reused after a commit. When the root changes, an old cached page
+        // with the right number can still contain the wrong data.
         if verify || prev != Some(m) {
             cache.nodes.clear();
             cache.order.clear();
@@ -80,6 +93,8 @@ impl<'a> Tree<'a> {
     }
     pub fn load(&mut self, id: u64) -> Result<Arc<Node>> {
         let off = self.m.offset(id)?;
+        // Arc::clone shares the decoded page. A caller can keep reading this page even if a
+        // later lookup evicts it from the cache.
         if let Some(node) = self.cache.nodes.get(&id) {
             return Ok(node.clone());
         }
@@ -101,6 +116,8 @@ impl<'a> Tree<'a> {
         self.m.pages += 1;
         Ok(self.m.pages)
     }
+    /// Prefer reusable space from the previous commit. Grow the file only when the current
+    /// operation runs out of spare IDs.
     fn allocate(&mut self) -> Result<u64> {
         if self.spare.is_empty() && self.m.free != 0 {
             let page = self.m.free;
@@ -108,6 +125,8 @@ impl<'a> Tree<'a> {
             let Node::Free(next, ids) = node.as_ref() else {
                 return Err(bad(self.m.offset(page)?, "expected free-list page"));
             };
+            // The list page itself is metadata. Its entries are reusable now, but the page
+            // describing them stays intact until the new root is published.
             self.m.free = *next;
             self.spare.extend_from_slice(ids);
             self.retire(page)?;
@@ -129,6 +148,8 @@ impl<'a> Tree<'a> {
     }
     fn remember(&mut self, id: u64, node: Arc<Node>) -> Result<()> {
         if let Some((old, evicted)) = self.cache.remember(id, node, self.capacity()) {
+            // A clean page can be forgotten. Write a changed page before dropping its last
+            // cached copy so the next lookup sees this batch’s edits.
             if self.dirty.remove(&old) {
                 self.persist(old, &evicted)?
             }
@@ -160,6 +181,8 @@ impl<'a> Tree<'a> {
         let id = if old != 0 && self.allocated.contains(&old) {
             old
         } else {
+            // If a published page is being replaced, leave it intact until commit.
+            // A brand-new page (old == 0) only needs a fresh ID.
             if old != 0 {
                 self.retire(old)?
             }
@@ -199,9 +222,12 @@ impl<'a> Tree<'a> {
         self.m.nonce = RandomState::new().hash_one(self.m.generation);
         Ok(())
     }
+    /// Publish a complete batch in two syncs. The first makes the pages durable. The second
+    /// makes the root that points to them durable.
     pub fn commit(&mut self) -> Result<()> {
         self.freelist()?;
         let mut ids: Vec<_> = self.dirty.drain().collect();
+        // Flush pages in file order, even though the dirty set has no fixed order.
         ids.sort_unstable();
         for id in ids {
             let page = self
@@ -215,6 +241,8 @@ impl<'a> Tree<'a> {
         self.file
             .sync_all()
             .map_err(|e| ioerr("sync INJ4 pages", self.path, e))?;
+        // Switch slots only after the pages are synced. If the new slot is torn, a reader
+        // can still select the previous complete root.
         let slot = 1 - self.cache.active;
         let off = (slot * SLOT) as u64;
         let header = self.m.encode();

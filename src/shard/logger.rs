@@ -1,3 +1,5 @@
+//! Each action has its own list. Order is preserved within a list. To record a read,
+//! call `add_read` explicitly after retrieving the value.
 use super::{Logger, LoggerActions};
 use crate::database::Rows;
 
@@ -37,6 +39,8 @@ impl Logger {
         }
     }
 
+    /// Select the same action list as `entries`, this time with permission to append or
+    /// move out its contents.
     pub(super) fn bucket_mut(&mut self, action: LoggerActions) -> &mut Rows {
         match action {
             LoggerActions::Read => &mut self.read,
@@ -63,6 +67,8 @@ impl Logger {
     }
 
     /// Move a single bucket out without cloning pairs or disturbing other actions.
+    /// The returned vector owns the logged strings. Taking it leaves an empty bucket so the
+    /// next call sees only newly recorded entries.
     pub fn take(&mut self, action: LoggerActions) -> Rows {
         std::mem::take(self.bucket_mut(action))
     }

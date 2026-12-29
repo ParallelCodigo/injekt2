@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.0] - 2026-12-29
+
+### Added
+
+- A [five-minute quick start](QUICKSTART.md) and a runnable notebook example.
+  Run `cargo run --example quickstart` twice to see a saved value survive a restart.
+- Rustdoc for the public database APIs, options, reports, errors and in-memory
+  helpers, including examples of missing keys, typed values and atomic edits.
+- Source comments tracing the path from a write to a committed file, including
+  page splits, journal replay, cache invalidation and recovery.
+
+This release keeps the 2.0.0 public API and storage formats. No migration is required.
+
 ## [2.0.0] - 2026-12-15
 
 Use [PagedDatabase](PAGED.md) for indexed disk reads, ordered ranges, checksummed copy-on-write pages and atomic batches. INJ4 is a new opt-in format. Older APIs continue to read their original files.

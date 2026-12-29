@@ -40,6 +40,16 @@ impl KnownFile {
     }
 
     /// Mutate the first value without exposing its indexed key for mutation.
+    /// Use [`Self::rename_key`] to change a key so future lookups see the new name.
+    ///
+    /// ```rust
+    /// use injekt2::file_manip::KnownFile;
+    /// let mut cache = KnownFile::from_entries("prefs.dat", [("theme", "dark")]);
+    /// if let Some(value) = cache.get_mut("theme") {
+    ///     *value = "light".into();
+    /// }
+    /// assert_eq!(cache.get("theme"), Some("light"));
+    /// ```
     pub fn get_mut(&mut self, key: &str) -> Option<&mut String> {
         let i = self.find_index(key)?;
         Some(&mut self.content[i].1)
@@ -105,6 +115,8 @@ impl KnownFile {
     /// Remove matching cached rows and return their count. An empty prefix matches all.
     pub fn remove_prefix(&mut self, prefix: &str) -> usize {
         let count = pairs::remove_prefix(&mut self.content, prefix);
+        // Removing rows can shift all later positions. Rebuild the lookup index only when
+        // at least one row was removed.
         if count != 0 {
             self.reindex();
         }

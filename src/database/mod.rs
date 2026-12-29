@@ -1,5 +1,20 @@
-//! Configurable, resource-limited database access using the original Injekt format.
-//! The legacy Instance API is unchanged. Operations coordinate through .injekt-lock.
+//! File-backed storage with explicit formats. To start a new project, see
+//! [`PagedDatabase`] and the [five-minute quick start](crate).
+//!
+//! | Handle | File format | Key behavior |
+//! | --- | --- | --- |
+//! | [`PagedDatabase`] | INJ4 | Unique keys, sorted reads, text or bytes |
+//! | [`JournalDatabase`] | IJ31 | Unique keys, groups of edits appended together |
+//! | [`TypedDatabase`] | INJ3 | Ordered snapshots with duplicate keys and typed values |
+//! | [`Database`] | INJ2 or legacy text | Ordered text rows, including duplicates |
+//!
+//! Use the engine that created your file. Changing its extension does not convert it.
+//! A **snapshot** stores the rows at one point in time. A **journal** records later
+//! edits. A **checkpoint** combines the two into a fresh base for future reads.
+//!
+//! Reads and writes use a neighboring `.injekt-lock` file. Leave it in place.
+//! A shared lock lets readers work together. An exclusive lock lets a writer
+//! finish before another operation can observe its changes.
 mod cache;
 mod config;
 mod journal;
@@ -20,40 +35,68 @@ use std::{
 };
 pub use typed::{TypedDatabase, TypedRows, Value};
 
+/// The result of a database operation. `Result<T>` holds either `Ok(T)` or an [`Error`].
+/// Inside a function returning this type, `?` forwards failures to its caller.
 pub type Result<T> = std::result::Result<T, Error>;
+/// Owned `(key, value)` text pairs in row order. A vector can keep several rows with the
+/// same key. See [`TypedRows`] for mixed text and binary values.
 pub type Rows = Vec<(String, String)>;
 
 /// Structured failure with context, including original OS error where available.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// A filesystem operation failed. Inspect `source` for the operating system error.
     Io {
+        /// The step that failed, such as opening the file or syncing a snapshot.
         operation: &'static str,
+        /// Path associated with the failed operation.
         path: PathBuf,
+        /// Underlying error, including its [`std::io::ErrorKind`].
         source: io::Error,
     },
+    /// A failure reported by the shared INJ2 storage routines.
     Storage(TErrors),
+    /// The file failed validation. Check that you opened it with the correct engine before
+    /// attempting recovery.
     Corrupt {
+        /// Byte position associated with the problem. Zero can indicate a file-wide issue.
         offset: u64,
+        /// Which format rule failed, such as an invalid length or checksum.
         reason: &'static str,
     },
+    /// An input, file or projected change exceeded a resource budget.
     Limit {
+        /// Name of the resource, including the unit when measured in bytes.
         resource: &'static str,
+        /// Maximum value allowed for this operation.
         limit: u64,
+        /// Observed or projected total, including the portion within the limit.
         actual: u64,
     },
+    /// A conflicting lock was still held when the configured wait expired.
     LockTimeout {
+        /// Database whose lock could not be acquired.
         path: PathBuf,
+        /// Configured wait budget. A zero duration requests a single immediate attempt.
         timeout: Duration,
     },
+    /// A write was attempted through a read-only handle.
     ReadOnly,
+    /// Creating this destination would overwrite an existing file.
     AlreadyExists(PathBuf),
+    /// The required database was absent at this path.
     Missing(PathBuf),
+    /// An option or argument was invalid. The message describes which constraint failed.
     InvalidConfig(&'static str),
+    /// [`Database::get_bytes`] found text that does not use the expected tagged lowercase
+    /// hex format.
     InvalidBinary,
     /// A typed read requested a different value kind than the one stored.
     TypeMismatch {
+        /// Kind requested by the caller, such as text.
         expected: &'static str,
+        /// Kind of the stored value, such as binary.
         actual: &'static str,
     },
 }
@@ -128,13 +171,21 @@ fn add(a: u64, b: u64) -> Result<u64> {
 /// Limits bound encoded bytes, record counts and decoded payload, not process RSS.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Maximum file size in bytes, including metadata and stored history.
     pub max_file_bytes: u64,
+    /// UTF-8 bytes allowed in one key. Use `key.len()` to check a string.
     pub max_key_bytes: u64,
+    /// Bytes allowed in one stored value. INJ2 counts the encoded text for binary helpers.
     pub max_value_bytes: u64,
+    /// Maximum live rows, including duplicates in engines that preserve them.
     pub max_entries: u64,
+    /// Maximum stored records, including edits that have since been superseded.
     pub max_records: u64,
+    /// Maximum number of input operations in a checked batch.
     pub max_batch_edits: u64,
+    /// Combined bytes of live keys and values before record headers or allocation overhead.
     pub max_live_bytes: u64,
+    /// Budget for key bytes in the index. An INJ2 scan also counts keys in earlier records.
     pub max_index_key_bytes: u64,
 }
 impl Default for Limits {
@@ -171,6 +222,8 @@ impl Limits {
         limit("value bytes", v.len() as u64, self.max_value_bytes)
     }
     fn projected(&self, count: u64, live: u64, keys: u64, row_overhead: u64) -> Result<u64> {
+        // A snapshot needs room for every live byte, a per-row prefix and one file header.
+        // Check the arithmetic before allocating or writing anything.
         limit("entries", count, self.max_entries)?;
         limit("records", count, self.max_records)?;
         limit("live bytes", live, self.max_live_bytes)?;
@@ -199,13 +252,26 @@ impl Limits {
         self.projected(rows.len() as u64, bytes, keys, String::ROW_OVERHEAD)
     }
 }
+/// Settings for [`Database`], [`TypedDatabase`] and [`JournalDatabase`].
+///
+/// Defaults allow writing and use a five-second lock timeout. Use [`Options::read_only`] to
+/// inspect an existing file, or [`PagedOptions`] for INJ4.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Reject writes through this handle. The lock file still needs to be writable.
     pub read_only: bool,
+    /// Let INJ2 and IJ31 create a missing database on writable opens. INJ3 uses
+    /// [`TypedDatabase::create_new`] explicitly.
     pub create_if_missing: bool,
+    /// Allow automatic checkpoints as the journal grows. A checkpoint folds old edits into
+    /// a fresh snapshot. Hard limits can still trigger one when this is off.
     pub auto_checkpoint: bool,
+    /// Journal growth threshold in bytes. IJ31 also waits for growth to reach the base
+    /// size. The default threshold is 1 MiB.
     pub checkpoint_threshold: u64,
+    /// Maximum wait for a file lock. `None` allows a blocking wait.
     pub lock_timeout: Option<Duration>,
+    /// Resource budgets applied when reading and writing this database.
     pub limits: Limits,
 }
 impl Default for Options {
@@ -232,81 +298,156 @@ impl Options {
         Ok(())
     }
 }
+/// Collect options for one path before opening the file. Chain settings from left to right,
+/// then call [`Self::open`] for text or [`Self::open_typed`] for an INJ3 snapshot.
+///
+/// ```rust
+/// use injekt2::database::Database;
+/// use std::time::Duration;
+/// let plan = Database::builder("notes.dat")
+///     .read_only(true)
+///     .lock_timeout(Duration::from_millis(250));
+/// assert!(plan.configuration().read_only);
+/// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
     path: PathBuf,
     options: Options,
 }
 impl Builder {
+    /// Require an existing database and reject writes when `value` is `true`.
     pub fn read_only(mut self, value: bool) -> Self {
         self.options.read_only = value;
         self
     }
+    /// Choose whether a writable text open may create a missing file.
     pub fn create_if_missing(mut self, value: bool) -> Self {
         self.options.create_if_missing = value;
         self
     }
+    /// Enable or disable threshold-based checkpoints on single text edits.
     pub fn auto_checkpoint(mut self, value: bool) -> Self {
         self.options.auto_checkpoint = value;
         self
     }
+    /// Request a checkpoint once the INJ2 journal reaches `bytes`. Use a positive value
+    /// with automatic checkpoints.
     pub fn checkpoint_threshold(mut self, bytes: u64) -> Self {
         self.options.checkpoint_threshold = bytes;
         self
     }
+    /// Set the lock wait budget. `Duration::ZERO` fails immediately on contention.
     pub fn lock_timeout(mut self, timeout: Duration) -> Self {
         self.options.lock_timeout = Some(timeout);
         self
     }
+    /// Wait without a timeout for the file lock. Avoid reentering the database from a
+    /// locked callback.
     pub fn blocking_lock(mut self) -> Self {
         self.options.lock_timeout = None;
         self
     }
+    /// Replace only the resource budgets. Other settings stay as configured.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.options.limits = limits;
         self
     }
+    /// Replace all options, including any settings made earlier in the chain.
     pub fn options(mut self, options: Options) -> Self {
         self.options = options;
         self
     }
+    /// Validate the settings and open a text database. See [`Database::open_with`] for
+    /// errors.
     pub fn open(self) -> Result<Database> {
         Database::open_with(self.path, self.options)
     }
 }
+/// Text storage format detected by an INJ2 scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// An INJ2 snapshot with checksums and optional appended edits.
     Native,
+    /// An older text file without the native snapshot header.
     Legacy,
 }
+/// State of the bytes checked by [`Database::inspect`]. A corrupt complete record returns
+/// an error instead of a report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Integrity {
+    /// Every byte belongs to a valid snapshot or record.
     Clean,
+    /// The file ends partway through a record. The valid prefix can still be read.
     RecoverableTail,
 }
+/// Counts and byte sizes from a full scan of a text database.
+///
+/// `entry_count` answers how many rows you can read now. `records` also includes history,
+/// so it can grow after repeated edits to a single key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statistics {
+    /// Which text format the scanner recognized.
     pub format: Format,
+    /// Whether the scanner reached the end of the file cleanly.
     pub integrity: Integrity,
+    /// Live rows, counting repeated keys separately.
     pub entry_count: u64,
+    /// Unique keys among those rows.
     pub distinct_keys: u64,
+    /// Complete records processed, including superseded writes and deletions.
     pub records: u64,
+    /// Total file length including any incomplete final record.
     pub file_bytes: u64,
+    /// Size of the native base snapshot and header, or zero for legacy data.
     pub snapshot_bytes: u64,
+    /// Valid bytes after the base snapshot. Includes all valid bytes for legacy data.
     pub journal_bytes: u64,
+    /// Length of the readable prefix, including the base snapshot.
     pub valid_bytes: u64,
+    /// Bytes past the last valid record that [`Database::recover_tail`] can trim.
     pub recoverable_tail_bytes: u64,
+    /// Combined UTF-8 length of live keys and values, excluding format overhead.
     pub live_payload_bytes: u64,
 }
 /// Batch edits are applied in order to one atomic snapshot. Insert skips
 /// duplicates, Put replaces the first match, Remove deletes all matches.
 #[derive(Clone, Debug)]
 pub enum BatchEdit {
+    /// Append the pair only if its key is absent.
     Insert(String, String),
+    /// Replace the first match in place or append a new row.
     Put(String, String),
+    /// Delete every occurrence of the supplied key.
     Remove(String),
+    /// Remove all rows at this point in the batch. Later edits may add new rows.
     Clear,
 }
+/// An INJ2 text database that keeps rows in insertion order.
+///
+/// [`Self::get`] reads the first match. [`Self::get_all`] keeps duplicates. A single edit
+/// usually appends a journal record. A batch writes one snapshot containing the resulting
+/// rows.
+///
+/// Try inserting the same key twice and then explicitly updating it.
+///
+/// ```rust
+/// use injekt2::database::{Database, Result};
+/// # fn main() -> Result<()> {
+/// # let dir = std::env::temp_dir().join(format!("injekt2-settings.dat-{}", std::process::id()));
+/// # std::fs::create_dir(&dir).unwrap();
+/// let path = "settings.dat";
+/// # let path = dir.join(path);
+/// let db = Database::open(&path)?;
+/// assert!(db.insert("theme", "dark")?);
+/// assert!(!db.insert("theme", "light")?); // Already present.
+/// assert!(db.put("theme", "light")?);
+/// assert!(!db.put("theme", "light")?); // Already identical.
+/// assert_eq!(db.get("theme")?.as_deref(), Some("light"));
+/// # std::fs::remove_file(&path).unwrap();
+/// # std::fs::remove_file(dir.join("settings.dat.injekt-lock")).unwrap();
+/// # std::fs::remove_dir(dir).unwrap();
+/// # Ok(()) }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Database {
     cache: cache::Cache<scan::Indexed>,
@@ -324,6 +465,8 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     Ok(p)
 }
 fn lock(path: &Path, exclusive: bool, timeout: Option<Duration>) -> Result<File> {
+    // A checkpoint can replace the data file. A separate lock file keeps readers and
+    // writers coordinating on the same object across that replacement.
     let side = reliability::sibling(path, ".injekt-lock");
     let f = OpenOptions::new()
         .read(true)
@@ -432,12 +575,22 @@ fn publish_rows_format(
     result
 }
 impl Database {
+    /// Start configuring a text database at `path`. This step performs no file I/O.
     pub fn builder(path: impl AsRef<Path>) -> Builder {
         Builder::new(path)
     }
+    /// Open or create a text database using [`Options::default`]. The parent directory must
+    /// exist. See [`Self::open_with`] for errors.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder(path).open()
     }
+    /// Resolve `path`, check `options` and build an index of the text records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Missing`] if the database is absent and creation is disabled.
+    /// Opening can also fail on invalid limits, malformed data, lock contention or I/O
+    /// errors. Read-only access still uses a writable lock file.
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let path = canonical(path.as_ref())?;
@@ -456,9 +609,11 @@ impl Database {
         db.indexed()?;
         Ok(db)
     }
+    /// Borrow the resolved database path used for future operations.
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Borrow the settings used to open this handle.
     pub fn options(&self) -> &Options {
         &self.options
     }
@@ -484,21 +639,29 @@ impl Database {
         self.clear_cache();
         Ok(self.scan()?.stats)
     }
+    /// Alias for [`Self::inspect`]. This scans the entire file even if a cached index
+    /// exists.
     pub fn statistics(&self) -> Result<Statistics> {
         self.inspect()
     }
+    /// Count live rows, including duplicate keys. For the unique count, see
+    /// [`Statistics::distinct_keys`].
     pub fn len(&self) -> Result<u64> {
         let _g = self.guard(false)?;
         Ok(self.indexed()?.stats.entry_count)
     }
+    /// Check whether there are any live rows. Deleted records can still occupy space.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Read the first matching text value as an owned string. `Ok(None)` means no match. An
+    /// empty string is still a value. Use [`Self::get_all`] for every match.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         let _g = self.guard(false)?;
         let mut s = self.indexed()?;
         s.get(key)
     }
+    /// Check for an exact key in the index without retrieving its value.
     pub fn contains_key(&self, key: &str) -> Result<bool> {
         let _g = self.guard(false)?;
         Ok(self.indexed()?.contains(key))
@@ -510,15 +673,20 @@ impl Database {
         let _g = self.guard(false)?;
         self.scan()?.visit(|k, v| visitor(k, v))
     }
+    /// Load all live pairs into memory in insertion order. For one value at a time, use
+    /// [`Self::for_each`].
     pub fn entries(&self) -> Result<Rows> {
         let _g = self.guard(false)?;
         self.scan()?.collect()
     }
+    /// Collect rows whose keys start with `prefix` in insertion order. An empty prefix
+    /// matches every row.
     pub fn prefix(&self, prefix: &str) -> Result<Rows> {
         let _g = self.guard(false)?;
         self.indexed()?.select(prefix, |k| k.starts_with(prefix))
     }
-    /// Half-open lexical range [start,end), in original entry order.
+    /// Collect rows with `start <= key < end` in insertion order. Reversed bounds return
+    /// [`Error::InvalidConfig`].
     pub fn range(&self, start: &str, end: &str) -> Result<Rows> {
         if start > end {
             return Err(Error::InvalidConfig("range start exceeds end"));
@@ -526,15 +694,28 @@ impl Database {
         let _g = self.guard(false)?;
         self.indexed()?.select(start, |k| k < end)
     }
+    /// Add a pair only if the key is absent. `Ok(true)` means inserted. `Ok(false)` leaves
+    /// the existing value untouched. Use [`Self::put`] to replace it.
     pub fn insert(&self, key: impl Into<String>, value: impl Into<String>) -> Result<bool> {
         self.single(BatchEdit::Insert(key.into(), value.into()))
     }
+    /// Replace the first matching value or append a new pair. Returns `true` if the
+    /// contents changed and `false` if the first value already matched.
+    ///
+    /// # Errors
+    ///
+    /// Writes can fail on read-only handles, validation or limit failures, lock timeouts
+    /// and I/O errors. If a sync fails, verify the stored value before retrying.
     pub fn put(&self, key: impl Into<String>, value: impl Into<String>) -> Result<bool> {
         self.single(BatchEdit::Put(key.into(), value.into()))
     }
+    /// Delete all rows with this key. Returns `true` if at least one row was removed and
+    /// `false` if the key was absent.
     pub fn remove(&self, key: impl Into<String>) -> Result<bool> {
         self.single(BatchEdit::Remove(key.into()))
     }
+    /// Replace the data with an empty snapshot, keeping the database file. This removes
+    /// every live row.
     pub fn clear(&self) -> Result<()> {
         self.batch([BatchEdit::Clear])
     }
@@ -548,6 +729,8 @@ impl Database {
             BatchEdit::Insert(k, _) | BatchEdit::Put(k, _) | BatchEdit::Remove(k) => k,
             BatchEdit::Clear => unreachable!(),
         };
+        // Put changes only the first duplicate. Remove deletes them all. Keep both sizes so
+        // we can check the projected live data without loading every value.
         let (matches, first_value, all_values) = s.matching_sizes(key);
         let key_len = key.len() as u64;
         let mut entries = stats.entry_count;
@@ -594,6 +777,8 @@ impl Database {
             BatchEdit::Insert(k, _) | BatchEdit::Put(k, _) | BatchEdit::Remove(k) => k.len() as u64,
             BatchEdit::Clear => 0,
         };
+        // A small edit can fit in the live data budget but overflow the journal. Rebuild
+        // the snapshot in that case so old history stops counting against the limit.
         let needs_compact = stats.format == Format::Legacy
             || new_len > self.options.limits.max_file_bytes
             || stats.records >= self.options.limits.max_records
@@ -613,6 +798,8 @@ impl Database {
                 .open(&self.path)
                 .map_err(|e| ioerr("open journal", &self.path, e))?;
             if stats.recoverable_tail_bytes > 0 {
+                // Resume at the last complete record. Appending past an unfinished record
+                // would hide the next valid edit from the reader.
                 f.set_len(stats.valid_bytes)
                     .map_err(|e| ioerr("truncate torn tail", &self.path, e))?;
             }
@@ -627,6 +814,8 @@ impl Database {
     }
     /// Apply all edits to a single atomic snapshot. Returns no partial changes
     /// on validation failure. Caller-supplied iterator runs under exclusive lock.
+    /// Do not call the same database inside the iterator. A later edit sees the result of
+    /// earlier edits in the batch.
     pub fn batch(&self, edits: impl IntoIterator<Item = BatchEdit>) -> Result<()> {
         let _g = self.guard(true)?;
         let mut s = self.scan()?;
@@ -669,6 +858,30 @@ impl Database {
     /// violation prevents publication. All writes use the existing atomic format.
     /// This callback is trusted Rust code; limits constrain the committed result,
     /// not arbitrary allocations performed inside the callback.
+    ///
+    /// The callback receives a private vector of rows. Return `Ok(value)` to publish your
+    /// edits and receive `value` back. Return `Err(error)` to abandon them.
+    ///
+    /// ```rust
+    /// use injekt2::database::{Database, Result};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-transaction.dat-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "transaction.dat";
+    /// # let path = dir.join(path);
+    /// let db = Database::open(&path)?;
+    /// let count = db.transaction(|rows| {
+    ///     rows.push(("shopping".into(), "tea".into()));
+    ///     rows.push(("shopping".into(), "milk".into()));
+    ///     Ok(rows.len())
+    /// })?;
+    /// assert_eq!(count, 2);
+    /// assert_eq!(db.get_all("shopping")?, ["tea", "milk"]);
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("transaction.dat.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn transaction<T>(&self, edit: impl FnOnce(&mut Rows) -> Result<T>) -> Result<T> {
         self.edit_snapshot(|rows| edit(rows).map(Snapshot::Publish))
     }
@@ -685,7 +898,10 @@ impl Database {
             }
         }
     }
+    /// Rewrite all live rows as one synced INJ2 snapshot. This folds in journal edits and
+    /// discards obsolete records. Requires write access.
     pub fn checkpoint(&self) -> Result<()> {
+        // Even with no edits, batch() writes a fresh snapshot of the live rows.
         self.batch(std::iter::empty())
     }
     /// Recover only an incomplete trailing record, after full validation.
@@ -757,7 +973,11 @@ impl Database {
         }
         self.put(key, value)
     }
+    /// Read the first value written with [`Self::put_bytes`]. A missing key gives
+    /// `Ok(None)`. Ordinary text or malformed hex gives [`Error::InvalidBinary`].
     pub fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        // transpose turns an optional decode result into a fallible optional value. A
+        // missing key stays absent while a decoding error reaches the caller.
         self.get(key)?.map(|v| decode_binary(&v)).transpose()
     }
 }
@@ -834,6 +1054,8 @@ impl Payload for String {
         self.len()
     }
 }
+// Each key points to positions in the ordered row vector. Multiple positions preserve
+// duplicates without making every lookup scan the entire vector.
 struct BatchState<V> {
     rows: Vec<Option<(String, V)>>,
     keys: std::collections::HashMap<String, Vec<usize>>,
@@ -879,6 +1101,8 @@ impl<V: Payload> BatchState<V> {
     fn remove(&mut self, key: &str) {
         if let Some(ids) = self.keys.remove(key) {
             for i in ids {
+                // Leave a hole instead of shifting later rows and invalidating their
+                // positions.
                 let (k, v) = self.rows[i].take().unwrap();
                 self.count -= 1;
                 self.live -= k.len() as u64 + v.byte_len() as u64;
@@ -888,6 +1112,8 @@ impl<V: Payload> BatchState<V> {
     }
     fn check(&mut self, l: &Limits) -> Result<()> {
         l.projected(self.count, self.live, self.key_bytes, V::ROW_OVERHEAD)?;
+        // When holes dominate, compact once and rebuild the positions together. The extra
+        // allowance avoids frequent rebuilds for small batches.
         if self.rows.len() as u64 > self.count.saturating_mul(2).saturating_add(1024) {
             let rows = std::mem::take(&mut self.rows)
                 .into_iter()
