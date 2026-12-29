@@ -1728,7 +1728,7 @@ pub mod local {
             self.append_content(pair);
             instance.set_key_value(key, value);
             instance.write_pair()?;
-            Ok(())
+            self.dual_check(&instance)
         }
         /// Removes matching local pairs, then deletes the key on disk.
         pub fn dual_delete(
@@ -1760,6 +1760,20 @@ pub mod local {
             instance.set_key_value(key, value);
             instance.update_pair()?;
 
+            Ok(())
+        }
+
+        /// Compares the local file content with the instance's content, returning an error if they do not match.
+        pub fn dual_check(&self, instance: &Instance) -> Result<(), TErrors> {
+            for (key, value) in instance.get_file_content() {
+                if let Some(existing) = self.get(key) {
+                    if existing != value {
+                        return Err(TErrors::IndexError);
+                    }
+                } else {
+                    return Err(TErrors::IndexError);
+                }
+            }
             Ok(())
         }
     }

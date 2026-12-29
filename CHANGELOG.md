@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.1]
+
+### Added
+
+- LocalFile gained `dual_check` functionality
+- 'dual_check' added to dual_write to avoid future incongruent writes
+
+## [2.1.0] - 2026-12-15
+
+### Added
+
+- Significant improvements to inline documentation
+- 5 minute quick start guide
+
 ## [2.0.0] - 2026-12-15
 
 Use [PagedDatabase](PAGED.md) for indexed disk reads, ordered ranges, checksummed copy-on-write pages and atomic batches. INJ4 is a new opt-in format. Older APIs continue to read their original files.
