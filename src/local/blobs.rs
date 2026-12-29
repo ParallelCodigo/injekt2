@@ -1,3 +1,5 @@
+//! A blob stores references to slices. The lifetime `'a` describes how long the source
+//! rows are available. A shorter borrow of the view itself can use a separate lifetime.
 use super::{Blob, BlobCollection, LocalFile, LocalFileCollection};
 
 impl<'a> Blob<'a> {
@@ -36,6 +38,14 @@ impl<'a> Blob<'a> {
 
     /// Borrow the first matching value anywhere in any slice.
     /// [`Blob::search_content`] only compares the first key of each slice.
+    ///
+    /// ```rust
+    /// use injekt2::local::{Blob, LocalFile};
+    /// let file = LocalFile::from_entries("prefs", [("font", "mono"), ("size", "12")]);
+    /// let view = Blob::from_file("app", &file);
+    /// assert_eq!(view.get("size"), Some("12")); // Searches every row.
+    /// assert!(view.search_content("size").is_none()); // First key is "font".
+    /// ```
     pub fn get(&self, key: &str) -> Option<&'a str> {
         self.iter_pairs().find(|p| p.0 == key).map(|p| p.1.as_str())
     }
@@ -71,6 +81,8 @@ impl<'a> Blob<'a> {
     }
 
     /// Clone all pairs into an independent owned file with this blob's title.
+    /// The result owns its rows. It can outlive the source files, and editing it does not
+    /// affect them.
     pub fn to_local_file(&self) -> LocalFile {
         LocalFile {
             title: self.title.clone(),

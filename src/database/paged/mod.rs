@@ -14,15 +14,29 @@ use pages::{Cache, Tree};
 /// Limits for the page engine. Page size applies only when creating a file.
 #[derive(Clone, Debug)]
 pub struct PagedOptions {
+    /// Size of each data page in bytes. Choose 4096 (default), 8192 or 16384. Existing
+    /// databases keep the size in their header.
     pub page_size: usize,
     /// Number of encoded page bytes to cache. Decoded objects have additional overhead.
     pub cache_bytes: usize,
+    /// Maximum committed file length, including both root slots and reusable pages.
+    /// Defaults to 1 TiB.
     pub max_file_bytes: u64,
+    /// Maximum size of one value in bytes (16 MiB by default), checked on writes and when
+    /// reading a value.
     pub max_value_bytes: u64,
+    /// How many edits one batch may receive, including repeated keys. Defaults to
+    /// 1,000,000.
     pub max_batch_edits: u64,
+    /// Maximum sum of input key and value bytes in a batch (256 MiB by default). A removal
+    /// still counts its key.
     pub max_batch_bytes: u64,
+    /// Set to `true` to reject writes and require an existing database.
     pub read_only: bool,
+    /// Create a missing file on open if writes are allowed. Enabled by default.
     pub create_if_missing: bool,
+    /// How long to wait for the file lock. Defaults to five seconds. `None` waits
+    /// indefinitely.
     pub lock_timeout: Option<Duration>,
 }
 impl Default for PagedOptions {
@@ -41,6 +55,13 @@ impl Default for PagedOptions {
     }
 }
 impl PagedOptions {
+    /// Check settings before touching the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] for an unsupported page size, a file budget too
+    /// small for the two root slots, or a value limit that cannot fit the format or
+    /// platform.
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.page_size, 4096 | 8192 | 16384)
             || self.max_file_bytes < DATA
@@ -51,6 +72,8 @@ impl PagedOptions {
         }
         Ok(())
     }
+    /// Return default limits with writes and automatic creation disabled. Pass these
+    /// options to [`PagedDatabase::open_with`] to avoid creating a file after a typo.
     pub fn read_only() -> Self {
         Self {
             read_only: true,
@@ -62,25 +85,47 @@ impl PagedOptions {
 /// Final edit wins. Text and binary values are stored natively.
 #[derive(Debug, Clone)]
 pub enum PageEdit {
+    /// Store the value under this key, replacing any previous value.
     Put(String, Value),
+    /// Delete this key if present. An absent key is allowed.
     Remove(String),
 }
+/// What [`PagedDatabase::inspect`] found in the committed tree.
+///
+/// A **page** is a fixed-size block of the file. The tree uses some blocks to find keys and
+/// others to hold data. Deleted rows can leave reusable space, so `pages` can stay the same
+/// even when `entries` falls.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct PageReport {
+    /// Bytes in each data page, as recorded in this file.
     pub page_size: usize,
+    /// Commit number in the selected root slot. One batch can change many rows at once.
     pub generation: u64,
+    /// All committed pages after the two root slots, including free pages.
     pub pages: u64,
+    /// Logical file length in bytes. An interrupted write can leave extra bytes on disk.
     pub committed_bytes: u64,
+    /// Number of live key-value pairs, counted by visiting the leaves.
     pub entries: u64,
+    /// Levels from the root to a leaf. Zero for an empty tree, one for a single leaf.
     pub height: usize,
+    /// Pages containing sorted keys and their values or references to larger values.
     pub leaves: u64,
+    /// Pages that route a search to child pages.
     pub branches: u64,
+    /// Pages holding chunks of values too large to store in a leaf.
     pub overflow_pages: u64,
+    /// Unused page IDs available for future writes.
     pub free_pages: u64,
+    /// Pages that store the list of available IDs. These are separate from `free_pages`.
     pub free_list_pages: u64,
 }
-/// INJ4 local database with a persistent copy-on-write B+ tree.
-/// Operations coordinate through the same sidecar as the legacy engines.
+/// A local key-value database with unique text keys and typed values.
+///
+/// A B+ tree is a sorted index. Reads follow a short path of pages to a key.
+/// Writes build a replacement path and publish it when the batch is ready.
+/// Clones share the page cache. Each operation locks the file independently.
+///
 #[doc = include_str!("../../../PAGED.md")]
 #[derive(Clone)]
 pub struct PagedDatabase {
@@ -105,16 +150,33 @@ impl PagedDatabase {
             cache: Default::default(),
         })
     }
+    /// Borrow the resolved path of the data file. This does not include the lock file.
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Open an INJ4 database, creating an empty one if the file is missing.
+    ///
+    /// Use a writable local directory that already exists. A relative path starts in the
+    /// current working directory. See [`Self::open_with`] for limits and errors.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path, PagedOptions::default())
     }
+    /// Open with explicit settings. A read-only handle still needs access to the writable
+    /// `.injekt-lock` file beside the database.
+    ///
+    /// Opening checks the root metadata and root page. Use [`Self::inspect`] to check the
+    /// rest of the tree.
+    ///
+    /// # Errors
+    ///
+    /// Missing files return [`Error::Missing`] when creation is disabled. Invalid settings,
+    /// a damaged root, lock timeouts and filesystem failures also return errors.
     pub fn open_with(path: impl AsRef<Path>, opts: PagedOptions) -> Result<Self> {
         let db = Self::handle(path.as_ref(), opts)?;
         {
             let create = db.opts.create_if_missing && !db.opts.read_only;
+            // Serialize creation so two first-time openers cannot initialize the same path.
+            // Release this guard before access() acquires its own shared lock.
             let _guard = lock(&db.path, create, db.opts.lock_timeout)?;
             if !exists(&db.path)? {
                 if !create {
@@ -135,6 +197,12 @@ impl PagedDatabase {
     }
     /// Atomic copy migration. Reject duplicate keys and refuse to overwrite
     /// an existing destination. Rows must fit the configured batch limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AlreadyExists`] if the destination exists, [`Error::ReadOnly`] for
+    /// read-only options, or [`Error::InvalidConfig`] for duplicate keys. The filesystem
+    /// must support hard links. After a sync error, check the destination before retrying.
     pub fn create_new(path: impl AsRef<Path>, opts: PagedOptions, rows: TypedRows) -> Result<Self> {
         let db = Self::handle(path.as_ref(), opts)?;
         if db.opts.read_only {
@@ -151,6 +219,8 @@ impl PagedDatabase {
         let path = &self.path;
         let opts = &self.opts;
         limit("batch edits", rows.len() as u64, opts.max_batch_edits)?;
+        // Sorting brings duplicate keys together. Reject them before creating a file so a
+        // migration cannot silently lose a row.
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if rows.windows(2).any(|x| x[0].0 == x[1].0) {
             return Err(Error::InvalidConfig("duplicate INJ4 key"));
@@ -167,6 +237,8 @@ impl PagedDatabase {
             .open(&temp)
             .map_err(|e| ioerr("create INJ4", path, e))?;
         let result = (|| {
+            // A new file starts with two identical roots. A later commit replaces just one
+            // slot, leaving a fallback if the write is interrupted.
             let header = Meta::new(opts.page_size).encode();
             f.write_all(&header)
                 .and_then(|_| f.write_all(&header))
@@ -190,6 +262,8 @@ impl PagedDatabase {
                     .and_then(|_| t.file.sync_all())
                     .map_err(|e| ioerr("sync imported root", path, e))?;
             }
+            // The completed temporary file gets a second name. Creating the link fails if
+            // the destination appeared while the import was running.
             fs::hard_link(&temp, path).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     Error::AlreadyExists(path.to_owned())
@@ -213,6 +287,8 @@ impl PagedDatabase {
         if write && self.opts.read_only {
             return Err(Error::ReadOnly);
         }
+        // The file lock coordinates processes. The mutex below protects the page cache
+        // shared by clones in this process. Always take them in this order.
         let _guard = lock(&self.path, write, self.opts.lock_timeout)?;
         let file = OpenOptions::new()
             .read(true)
@@ -224,6 +300,8 @@ impl PagedDatabase {
         if write {
             t.begin()?;
         }
+        // The closure can build new pages, but only commit() makes them reachable. An early
+        // return here also leaves the cache without a valid generation tag.
         let result = run(&mut t)?;
         if write {
             t.commit()?;
@@ -231,40 +309,112 @@ impl PagedDatabase {
         t.cache.tag = Some(t.m);
         Ok(result)
     }
+    /// Read the count of distinct keys from the current root without visiting every row.
     pub fn len(&self) -> Result<u64> {
         self.access(false, false, |t| Ok(t.m.entries))
     }
+    /// Return `true` when the database has no keys. An empty database still has a header.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Read the actual page size in bytes, including when another size was requested at
+    /// open.
     pub fn page_size(&self) -> Result<usize> {
         self.access(false, false, |t| Ok(t.m.size))
     }
+    /// Return the maximum UTF-8 byte length of a key. For 4096-byte pages the limit is 992
+    /// bytes. Check `key.len()` because one character can take several bytes.
     pub fn max_key_bytes(&self) -> Result<usize> {
         self.access(false, false, |t| Ok(t.m.max_key()))
     }
+    /// Count decoded pages currently held in memory by this handle and its clones.
     pub fn cached_pages(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).count()
     }
+    /// Release cached pages for this handle and its clones. Stored data stays on disk.
     pub fn clear_cache(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Cache::default()
     }
+    /// Read a value by exact key. The returned [`Value`] belongs to the caller.
+    ///
+    /// `Ok(None)` means the key was absent. A failed read returns `Err` so you can
+    /// distinguish a missing note from a damaged file.
+    ///
+    /// ```rust
+    /// use injekt2::database::{PagedDatabase, Result, Value};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-lookup.inj4-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "lookup.inj4";
+    /// # let path = dir.join(path);
+    /// let db = PagedDatabase::open(&path)?;
+    /// db.put("note/1", Value::Text("Buy limes".into()))?;
+    /// assert_eq!(db.get("note/1")?, Some(Value::Text("Buy limes".into())));
+    /// db.remove("note/1")?;
+    /// assert_eq!(db.get("note/1")?, None);
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("lookup.inj4.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         self.access(false, false, |t| t.get(key))
     }
     /// All reads observe one locked generation.
+    /// The output follows the input order, including duplicate requests. Missing keys keep
+    /// their position as `None`. An error fails the entire call.
     pub fn get_many<K: AsRef<str>>(&self, keys: &[K]) -> Result<Vec<Option<Value>>> {
         self.access(false, false, |t| {
             keys.iter().map(|k| t.get(k.as_ref())).collect()
         })
     }
+    /// Insert a new key or replace its value in one commit. Use [`Self::batch`] to commit
+    /// several related changes together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for read-only handles, exceeded limits, or a failed lock, read or
+    /// write. After a sync failure, reopen and check the value before retrying.
     pub fn put(&self, key: impl Into<String>, value: Value) -> Result<()> {
         self.batch([PageEdit::Put(key.into(), value)])
     }
+    /// Remove a key if present. A missing key is allowed. The operation still requires
+    /// write access. Freed space can be reused, so the file may keep its size.
     pub fn remove(&self, key: impl Into<String>) -> Result<()> {
         self.batch([PageEdit::Remove(key.into())])
     }
     /// Commit edits under one new root. Input runs before the exclusive lock.
+    ///
+    /// If a key appears more than once, its last edit wins. All inputs count toward the
+    /// limits. An empty batch on a writable handle makes no commit.
+    ///
+    /// # Errors
+    ///
+    /// A rejected edit prevents publication of the whole batch. If syncing the new root
+    /// fails, reopen and verify the result before retrying.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use injekt2::database::{PageEdit, PagedDatabase, Result, Value};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-batch.inj4-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "batch.inj4";
+    /// # let path = dir.join(path);
+    /// let db = PagedDatabase::open(&path)?;
+    /// db.batch([
+    ///     PageEdit::Put("note/2".into(), Value::Text("Tea".into())),
+    ///     PageEdit::Put("note/1".into(), Value::Text("Milk".into())),
+    ///     PageEdit::Remove("note/2".into()),
+    /// ])?;
+    /// let notes = db.get_many(&["note/2", "note/1"])?;
+    /// assert_eq!(notes, [None, Some(Value::Text("Milk".into()))]);
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("batch.inj4.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn batch(&self, edits: impl IntoIterator<Item = PageEdit>) -> Result<()> {
         if self.opts.read_only {
             return Err(Error::ReadOnly);
@@ -281,6 +431,8 @@ impl PagedDatabase {
             limit("value bytes", n, self.opts.max_value_bytes)?;
             bytes = add(bytes, k.len() as u64 + n)?;
             limit("batch bytes", bytes, self.opts.max_batch_bytes)?;
+            // A later edit for the same key replaces the earlier one in this map. Charge
+            // both edits above so repeated keys cannot bypass the input budget.
             pending.insert(k, v);
         }
         if pending.is_empty() {
@@ -293,8 +445,41 @@ impl PagedDatabase {
             Ok(())
         })
     }
-    /// Half-open lexical range. Return false from the callback to stop.
-    /// The shared lock is held throughout. Do not reenter this database.
+    /// Read one matching row at a time without collecting an entire range.
+    /// The callback holds a shared lock. Do not call this database again inside it.
+    ///
+    /// Visit keys in ascending order from `start` (included) to `end` (excluded). `None`
+    /// continues through the last key. Return `Ok(true)` to keep reading, `Ok(false)` to
+    /// finish successfully, or `Err` to propagate a failure.
+    ///
+    /// # Errors
+    ///
+    /// A start above the end returns [`Error::InvalidConfig`]. File errors and callback
+    /// errors stop the scan immediately.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use injekt2::database::{PagedDatabase, Result, Value};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-scan.inj4-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "scan.inj4";
+    /// # let path = dir.join(path);
+    /// let db = PagedDatabase::open(&path)?;
+    /// db.put("b", Value::Binary(vec![2]))?;
+    /// db.put("a", Value::Binary(vec![1]))?;
+    /// let mut first = None;
+    /// db.visit_range("a", None, |key, _| {
+    ///     first = Some(key.to_owned());
+    ///     Ok(false) // Only the first match is needed.
+    /// })?;
+    /// assert_eq!(first.as_deref(), Some("a"));
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("scan.inj4.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn visit_range(
         &self,
         start: &str,
@@ -311,6 +496,10 @@ impl PagedDatabase {
             .map(drop)
         })
     }
+    /// Collect rows in key order with `start <= key < end`. For example, `range("a", "c")`
+    /// includes `"a"` and `"b"` but excludes `"c"`. Equal bounds give an empty vector.
+    /// Reversed bounds return [`Error::InvalidConfig`]. Use [`Self::visit_range`] for large
+    /// results.
     pub fn range(&self, start: &str, end: &str) -> Result<TypedRows> {
         let mut rows = vec![];
         self.visit_range(start, Some(end), |k, v| {
@@ -319,6 +508,8 @@ impl PagedDatabase {
         })?;
         Ok(rows)
     }
+    /// Collect every key-value pair whose key starts with `prefix`, in key order. `"note/"`
+    /// matches `"note/1"` and `"note/2"`. An empty prefix loads every row.
     pub fn prefix(&self, prefix: &str) -> Result<TypedRows> {
         self.access(false, false, |t| {
             let mut rows = vec![];
@@ -337,6 +528,14 @@ impl PagedDatabase {
     }
     /// Full validation, including tree heights, branch fences, overflow
     /// chains and the disjointness and completeness of the free list.
+    ///
+    /// This reads the tree from disk and tracks visited page IDs in memory. Use it for
+    /// diagnostics. [`Self::len`] is cheaper if you only want the entry count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for inconsistent pages, exceeded limits or file access failures. No
+    /// pages are repaired or deleted.
     pub fn inspect(&self) -> Result<PageReport> {
         self.access(false, true, |t| t.verify())
     }

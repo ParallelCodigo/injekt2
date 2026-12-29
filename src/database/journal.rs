@@ -18,10 +18,14 @@ const END: &[u8; 4] = b"END1";
 /// An ordered edit in an atomic typed journal batch. Last edit per key wins.
 #[derive(Debug, Clone)]
 pub enum JournalEdit {
+    /// Insert or replace a typed value. A later edit to this key can override it.
     Put(String, Value),
+    /// Remove this key if present. Later edits can put it back.
     Remove(String),
 }
 type Changes = BTreeMap<String, Option<Value>>;
+/// Where to find one live value. Keeping offsets lets the index skip storing whole values
+/// in memory.
 #[derive(Debug, Clone, Copy)]
 struct Location {
     offset: u64,
@@ -46,6 +50,8 @@ impl State {
 
     fn install(&mut self, key: String, value: Option<Location>) {
         let k = key.len() as u64;
+        // Subtract the old entry first. A replacement changes the live byte count, and a
+        // removal stops here without installing a new location.
         if let Some(old) = self.rows.remove(&key) {
             self.keys -= k;
             self.live -= k + old.n as u64;
@@ -103,6 +109,8 @@ fn header(base: u64) -> [u8; 48] {
     h[44..].copy_from_slice(&crc.to_le_bytes());
     h
 }
+/// Reconstruct the live index from the base and complete frames. `state.end` always points
+/// just past the last validated frame. A short final append leaves it unchanged.
 fn replay(f: &mut File, path: &Path, len: u64, l: &Limits) -> Result<State> {
     limit("file bytes", len, l.max_file_bytes)?;
     if len < HEADER + FRAME {
@@ -145,12 +153,16 @@ fn replay(f: &mut File, path: &Path, len: u64, l: &Limits) -> Result<State> {
             break;
         }
         let size = long(&prefix[4..]);
+        // The length is stored twice, once with every bit flipped. A mismatch signals
+        // damage before the reader trusts the size or allocates memory.
         if long(&prefix[12..]) != !size || size > u64::MAX - FRAME {
             return Err(bad(start, "bad transaction length"));
         }
         if start == HEADER && size + FRAME != base - HEADER {
             return Err(bad(start, "invalid base frame"));
         }
+        // A plausible length beyond the end means the last append did not finish. Stop
+        // before parsing any of its edits.
         if size + FRAME > left {
             break;
         }
@@ -184,6 +196,8 @@ fn replay(f: &mut File, path: &Path, len: u64, l: &Limits) -> Result<State> {
             if kind == 0 && std::str::from_utf8(&vb).is_err() {
                 return Err(bad(pos, "invalid text"));
             }
+            // Skip the nine-byte edit prefix and the key. This offset lets get() jump
+            // directly to the first byte of the value.
             let loc = Location {
                 offset: pos + 9 + k,
                 n: n as u32,
@@ -195,6 +209,8 @@ fn replay(f: &mut File, path: &Path, len: u64, l: &Limits) -> Result<State> {
         }
         let mut footer = [0; 8];
         read(&mut footer)?;
+        // Only the local replay state has seen these edits. A bad footer discards that
+        // state by returning an error before the caller can cache it.
         if word(&footer) != !crc || &footer[4..] != END {
             return Err(bad(start, "invalid transaction footer"));
         }
@@ -247,6 +263,8 @@ impl<W: Write> FrameWriter<W> {
         })
     }
     fn edit(&mut self, k: &str, v: Option<&Value>) -> io::Result<Option<Location>> {
+        // Kinds 0 and 1 carry text or bytes. Kind 2 is a deletion, so an empty byte vector
+        // can still represent a real value.
         let (kind, data) = v.map_or((2, &[][..]), Value::parts);
         let mut b = [0; 9];
         b[0] = kind;
@@ -340,8 +358,16 @@ fn publish(path: &Path, rows: &Changes, l: &Limits, source: Option<(&State, File
 }
 
 type CachedState = Option<(reliability::Stamp, State)>;
-/// An opt-in IJ31 typed key/value store. Cooperating processes use the
-/// same lock protocol as INJ2. Opening never changes existing formats.
+/// A local IJ31 journal with one text or binary value per key.
+/// Writers use the same locking protocol as INJ2. Opening never converts a file.
+///
+/// Use this engine for frequent small changes. It keeps keys and file positions in memory
+/// and reads the actual values on demand. A **frame** groups edits in one record with a
+/// checksum. A **checkpoint** rewrites the current data into a fresh base to keep the
+/// history from growing indefinitely.
+///
+/// New handles use [`Durability::Immediate`]. Read [`Self::with_durability`] before
+/// changing when writes are synced.
 #[derive(Clone)]
 pub struct JournalDatabase {
     durability: Durability,
@@ -366,7 +392,7 @@ pub enum Durability {
     /// Request a data sync, including metadata required to retrieve it.
     DataOnly,
     /// Flush userspace buffers. An OS/power failure can lose acknowledged writes.
-    /// Call sync() to establish a durable boundary.
+    /// Call [`JournalDatabase::sync`] to request a durable boundary.
     Deferred,
 }
 impl Durability {
@@ -378,22 +404,38 @@ impl Durability {
         }
     }
 }
+/// Storage and index measurements returned by [`JournalDatabase::inspect`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalReport {
+    /// Bytes through the last complete, validated transaction, including the base.
     pub valid_bytes: u64,
+    /// Incomplete bytes a call to [`JournalDatabase::recover_tail`] could remove.
     pub recoverable_tail_bytes: u64,
+    /// File header plus the initial frame written at creation or the last checkpoint.
     pub base_bytes: u64,
+    /// Total length of live keys and values, with no record headers or obsolete values.
     pub live_bytes: u64,
+    /// Number of distinct keys that currently have a value.
     pub entries: u64,
+    /// Number of individual edits processed, including base rows, overwritten keys and
+    /// removals. A single transaction may contain several edits.
     pub records: u64,
+    /// Estimate for retaining the active key index, including an allowance per key. Actual
+    /// memory use varies.
     pub estimated_index_bytes: u64,
 }
 impl JournalDatabase {
+    /// Return this handle with a new sync policy for future appends. Already cloned handles
+    /// keep their own policy.
+    ///
+    /// With [`Durability::Deferred`], a successful write can still be lost on a power
+    /// failure. Call [`Self::sync`] before treating a group of deferred writes as durable.
     #[must_use]
     pub fn with_durability(mut self, policy: Durability) -> Self {
         self.durability = policy;
         self
     }
+    /// Read the current append policy. New handles start with [`Durability::Immediate`].
     pub fn durability(&self) -> Durability {
         self.durability
     }
@@ -405,9 +447,13 @@ impl JournalDatabase {
         self.cache_budget = bytes;
         self
     }
+    /// Forget the retained index for this handle and its cache-sharing clones. The next
+    /// read rebuilds it from the journal.
     pub fn clear_cache(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    /// Estimate bytes held by the retained index. Returns zero if there is no cached index
+    /// or it has no entries.
     pub fn cached_index_bytes(&self) -> u64 {
         self.cache
             .lock()
@@ -428,6 +474,8 @@ impl JournalDatabase {
         self.check(false)
     }
     /// Validate first, then discard only an incomplete trailing transaction.
+    /// Returns the number of bytes removed. A complete frame with a bad checksum is an
+    /// error and is left in place.
     pub fn recover_tail(&self) -> Result<u64> {
         Ok(self.check(true)?.recoverable_tail_bytes)
     }
@@ -474,12 +522,23 @@ impl JournalDatabase {
         })
     }
 
+    /// Borrow the resolved path of the journal file.
     pub fn path(&self) -> &Path {
         &self.path
     }
+    /// Open an IJ31 journal with default limits. Create an empty one if the path is
+    /// missing. The parent directory must already exist.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path, Options::default())
     }
+    /// Open a journal and build the key index by replaying its complete transactions. Use
+    /// [`Options::read_only`] to require an existing file and disable writes.
+    ///
+    /// # Errors
+    ///
+    /// Invalid settings, a missing required file, failed locks, I/O failures, budget
+    /// violations and corrupt complete records all fail the open. An incomplete final
+    /// append can be inspected with [`Self::inspect`].
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let db = Self {
@@ -544,6 +603,8 @@ impl JournalDatabase {
             .write(write)
             .open(&self.path)
             .map_err(|e| ioerr("open journal", &self.path, e))?;
+        // Take the index out of the cache while it is being updated. If replay or the
+        // operation fails, a partially changed index cannot be reused.
         let mut state = match slot.take() {
             Some((saved, s)) if saved == stamp => s,
             _ => replay(&mut f, &self.path, stamp.len, &self.options.limits)?,
@@ -558,12 +619,17 @@ impl JournalDatabase {
         }
         Ok(value)
     }
+    /// Count distinct live keys. Replacing a value does not increase this count.
     pub fn len(&self) -> Result<u64> {
         self.access(false, |s, _, _| Ok((s.rows.len() as u64, true)))
     }
+    /// Return `true` if no key has a live value, even if the journal still contains
+    /// history.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
     }
+    /// Read an owned value by exact key. An absent or deleted key returns `Ok(None)`. A
+    /// failed read or checksum check returns an error.
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         self.access(false, |s, mut f, _| {
             Ok((
@@ -575,6 +641,8 @@ impl JournalDatabase {
             ))
         })
     }
+    /// Load all live pairs into memory in ascending key order. Use [`Self::for_each`] to
+    /// work with one decoded value at a time.
     pub fn entries(&self) -> Result<TypedRows> {
         self.access(false, |s, mut f, _| {
             let mut rows = Vec::with_capacity(s.rows.len());
@@ -584,13 +652,51 @@ impl JournalDatabase {
             Ok((rows, true))
         })
     }
+    /// Insert or replace one text or binary value using this handle’s sync policy. See
+    /// [`Self::batch`] for failures and multi-key writes.
     pub fn put(&self, key: impl Into<String>, value: Value) -> Result<()> {
         self.batch([JournalEdit::Put(key.into(), value)])
     }
+    /// Record a deletion. An absent key is allowed. Old data can remain in the file until a
+    /// checkpoint.
     pub fn remove(&self, key: impl Into<String>) -> Result<()> {
         self.batch([JournalEdit::Remove(key.into())])
     }
-    /// Commit all edits in a single frame, with one final value per key.
+    /// Commit a group of edits together, with one final value per key.
+    ///
+    /// The last edit for each key wins. Each input counts against the budget before
+    /// duplicate keys are combined. A checkpoint may fold these changes directly into a new
+    /// base.
+    ///
+    /// # Errors
+    ///
+    /// Read-only handles, invalid data, exceeded limits, lock failures and I/O errors
+    /// prevent a successful return. After a sync error, reopen and verify before retrying.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use injekt2::database::{JournalDatabase, JournalEdit, Result, Value};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-tasks.ij31-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "tasks.ij31";
+    /// # let path = dir.join(path);
+    /// let db = JournalDatabase::open(&path)?;
+    /// db.put("todo", Value::Text("Test backups".into()))?;
+    /// db.batch([
+    ///     JournalEdit::Remove("todo".into()),
+    ///     JournalEdit::Put("done".into(), Value::Text("Test backups".into())),
+    /// ])?;
+    /// assert_eq!(db.get("todo")?, None);
+    /// assert_eq!(db.len()?, 1);
+    /// db.checkpoint()?;
+    /// assert_eq!(db.get("done")?, Some(Value::Text("Test backups".into())));
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("tasks.ij31.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn batch(&self, edits: impl IntoIterator<Item = JournalEdit>) -> Result<()> {
         let l = &self.options.limits;
         let mut delta = Changes::new();
@@ -607,6 +713,8 @@ impl JournalDatabase {
                 9 + k.len() as u64 + v.as_ref().map_or(0, |v| v.byte_len() as u64),
             )?;
             limit("batch bytes", bytes, l.max_file_bytes)?;
+            // The sorted map keeps one final action per key. `None` means delete, which is
+            // different from storing a zero-length value.
             delta.insert(k, v);
         }
         self.commit(delta, false)
@@ -625,6 +733,9 @@ impl JournalDatabase {
             let bytes = measure(&delta)?;
             let end = add(s.end, bytes)?;
             let records = add(s.records, delta.len() as u64)?;
+            // Compacting before the append can avoid hitting a hard limit. Waiting for at
+            // least one base worth of growth also limits how often large files are
+            // rewritten.
             if force
                 || end > l.max_file_bytes
                 || records > l.max_records
@@ -649,6 +760,8 @@ impl JournalDatabase {
                     return Err(ioerr("append journal batch", &self.path, e));
                 }
             };
+            // The offsets become safe for subsequent reads only after the entire frame and
+            // the requested sync have succeeded.
             for (k, v) in changes {
                 s.install(k, v)
             }

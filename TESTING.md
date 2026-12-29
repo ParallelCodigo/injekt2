@@ -15,6 +15,7 @@ All tests use isolated temporary files or in-memory byte buffers. No real databa
 | tests/concurrency.rs | Eight concurrent writers, transaction counters, atomic reader observations, independent lock domains, panic recovery and conflicts |
 | tests/api_contracts.rs | Log transfer and reuse, indexed edits, active pair preservation, staged conflicts and recovery, local collection order, borrowed slice identity and error paths |
 | tests/blob.rs and tests/blob_collection.rs | Borrowed slices, ordered groups, first-match semantics |
+| tests/quickstart.rs | Check that the full program compiled by rustdoc in QUICKSTART.md matches the runnable Cargo example |
 | src/storage_tests.rs | Independent CRC and wire-format fixtures, every single-bit mutation of representative complete native snapshot/frame, all torn frame boundaries, malformed checksummed payloads, 20,000 deterministic parser fuzz inputs, every split of a 2 KiB CRC input, serial/parallel equivalence, oversized records, injected write and seek failures |
 | tests/perf.rs and storage benchmark | Opt-in optimized microbenchmarks |
 | Rust documentation | Compiled and runnable API examples |
@@ -24,6 +25,12 @@ All tests use isolated temporary files or in-memory byte buffers. No real databa
     cargo test --locked
     cargo test --locked --release
     cargo fmt --all -- --check
+    cargo rustdoc --locked --lib -- -D warnings -D missing_docs
+
+To try the [five-minute quick start](QUICKSTART.md), run
+`cargo run --example quickstart` twice from the repository root.
+With a fresh `quickstart.inj4`, the first run saves a note and the second
+prints `Your note: Buy limes`. Later runs read the same file.
 
 Target a specific suite, for example:
 

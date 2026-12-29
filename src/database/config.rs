@@ -4,6 +4,19 @@ use super::*;
 impl Limits {
     /// Set a total file budget in bytes, leaving all other defaults in force.
     /// Call `validate` to check a budget before opening a file.
+    ///
+    /// This sets the encoded file budget, including headers. The other limits still apply,
+    /// so increasing this value alone will not increase the maximum size of one value.
+    ///
+    /// ```rust
+    /// use injekt2::database::{Limits, Result};
+    /// # fn main() -> Result<()> {
+    /// let limits = Limits::for_file_bytes(4096);
+    /// limits.validate()?;
+    /// let bytes = limits.check_rows(&[("theme".into(), "dark".into())])?;
+    /// assert!(bytes <= 4096);
+    /// # Ok(()) }
+    /// ```
     pub fn for_file_bytes(bytes: u64) -> Self {
         Self {
             max_file_bytes: bytes,
@@ -41,6 +54,8 @@ impl Options {
     }
 
     /// Require an existing database and disallow writes through this handle.
+    /// The database file stays unchanged. Coordinating with other processes can still
+    /// require creating a lock file beside it.
     pub fn read_only() -> Self {
         Self {
             read_only: true,
@@ -142,6 +157,8 @@ impl Statistics {
 
     /// Bytes required for a compact native snapshot, including field lengths.
     /// Saturates for manually constructed statistics exceeding the u64 range.
+    /// The estimate counts the native header, two length fields per row and each live key
+    /// and value. It excludes old edits that a checkpoint discards.
     pub fn checkpoint_bytes(&self) -> u64 {
         self.live_payload_bytes
             .saturating_add(self.entry_count.saturating_mul(String::ROW_OVERHEAD))

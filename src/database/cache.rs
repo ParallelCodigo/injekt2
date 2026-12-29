@@ -4,6 +4,8 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 type Slot<T> = Option<(reliability::Stamp, Arc<T>)>;
+/// Clones share the same slot through the outer `Arc`. An inner `Arc` lets readers keep
+/// using a completed index after the mutex has been released.
 pub(super) struct Cache<T>(Arc<Mutex<Slot<T>>>);
 impl<T> Clone for Cache<T> {
     fn clone(&self) -> Self {
@@ -24,6 +26,8 @@ impl<T> Cache<T> {
     pub(super) fn clear(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    /// Reuse the index when the file stamp still matches. Otherwise call `build` under the
+    /// mutex so two readers do not build the same index at once.
     pub(super) fn read(
         &self,
         path: &Path,
@@ -39,8 +43,12 @@ impl<T> Cache<T> {
                 return Ok(index.clone());
             }
         }
+        // Clear the old slot first. If rebuilding fails, the next read must validate the
+        // file again instead of returning an obsolete index.
         *slot = None;
         let index = Arc::new(build()?);
+        // Only native headers carry the generation information used for reuse. A legacy
+        // file can be read, but its index is rebuilt on each access.
         if stamp.header[..4] == storage::SNAPSHOT.to_le_bytes() && &stamp.header[4..8] == magic {
             *slot = Some((stamp, index.clone()));
         }

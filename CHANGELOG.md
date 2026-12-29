@@ -7,19 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.1.1]
+## [2.1.0] - 2026-12-29
 
 ### Added
 
-- LocalFile gained `dual_check` functionality
-- 'dual_check' added to dual_write to avoid future incongruent writes
+- A [five-minute quick start](QUICKSTART.md) and a runnable notebook example.
+  Run `cargo run --example quickstart` twice to see a saved value survive a restart.
+- Rustdoc for the public database APIs, options, reports, errors and in-memory
+  helpers, including examples of missing keys, typed values and atomic edits.
+- Source comments tracing the path from a write to a committed file, including
+  page splits, journal replay, cache invalidation and recovery.
 
-## [2.1.0] - 2026-12-15
-
-### Added
-
-- Significant improvements to inline documentation
-- 5 minute quick start guide
+This release keeps the 2.0.0 public API and storage formats. No migration is required.
 
 ## [2.0.0] - 2026-12-15
 

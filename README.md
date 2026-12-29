@@ -2,7 +2,20 @@
 
 A dependency-free embedded key-value store for Rust 1.89 and later.
 
-**New in 2.0** — [PagedDatabase](PAGED.md) keeps an ordered B+ tree on disk.
+**[Five-minute quick start](https://github.com/ParallelCodigo/injekt2/blob/v2.1.0/QUICKSTART.md)**
+builds a notebook that remembers a note between runs. In a checkout of this
+repository, try it now by running the same command twice.
+
+```sh
+cargo run --example quickstart
+cargo run --example quickstart
+```
+
+The first run saves a note in `quickstart.inj4`. The second prints
+`Your note: Buy limes`. See the [commented source](https://github.com/ParallelCodigo/injekt2/blob/v2.1.0/examples/quickstart.rs)
+or browse the [API reference](https://docs.rs/injekt2/2.1.0/injekt2/).
+
+[**PagedDatabase**](PAGED.md) keeps an ordered B+ tree on disk.
 Choose [JournalDatabase](JOURNAL.md) for append-heavy workloads. Existing
 INJ2 and INJ3 APIs keep their original formats. Migration is an explicit
 copy into a new file. See the [engine selection guide](PAGED.md#choosing-an-engine),
@@ -31,10 +44,10 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-injekt2 = "2.0.0"
+injekt2 = "2.1.0"
 ```
 
-See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v1.2.0/STRUCTS.md) for 1.2.0 examples covering bulk operations, conditional writes, cached reads and borrowed data.
+See the [expanded struct API](https://github.com/ParallelCodigo/injekt2/blob/v2.1.0/STRUCTS.md) for examples covering bulk operations, conditional writes, cached reads and borrowed data.
 
 ---
 
@@ -68,7 +81,7 @@ See the [desktop guide](https://github.com/ParallelCodigo/injekt-admin#readme) f
 
 ---
 
-## Quick start with INJ4
+## Write and read a setting with INJ4
 
 ```rust
 use injekt2::database::{PagedDatabase, Result, Value};
@@ -352,9 +365,11 @@ snapshot or journal format or adding dependencies:
 
 New APIs in v0.9.0:
 
-    db.read_data()?;
-    let value = db.get_cached_value("key"); // expected O(1), no disk I/O
-    db.verify_and_refresh()?; // full checksum validation, refuses staged edits
+```rust
+db.read_data()?;
+let value = db.get_cached_value("key"); // expected O(1), no disk I/O
+db.verify_and_refresh()?; // full checksum validation, refuses staged edits
+```
 
 Incremental refresh does not re-check previously validated bytes for latent corruption. Use verify_and_refresh when a full integrity scan is required.
 
@@ -362,8 +377,10 @@ Incremental refresh does not re-check previously validated bytes for latent corr
 
 Run optimized benchmarks on temporary databases:
 
-    cargo test --release --test perf -- --ignored --nocapture
-    cargo test --release --lib benchmark_snapshot_serialization -- --ignored --nocapture
+```sh
+cargo test --release --test perf -- --ignored --nocapture
+cargo test --release --lib benchmark_snapshot_serialization -- --ignored --nocapture
+```
 
 On one test machine (8 available logical CPUs), medians for 100,000 cached
 keys were 2303.069 ms linear vs. 0.979 ms indexed for 10,000 queries, and
@@ -389,8 +406,8 @@ speed guarantees.
   the snapshot size or 1 MiB. `write_all()` forces a checkpoint and reports
   its outcome. The sync cost is the durability tradeoff for single-key writes.
 - A cold open still reads the entire file. Cached key lookups use a hash index; v0.8.0 used linear scans.
-  This is an embedded key-value store, not SQLite: no SQL, indexed disk
-  lookups, or transactions across multiple databases. Guarantees depend on
+  For indexed disk lookups, use `PagedDatabase` (INJ4). None of the engines
+  support SQL or transactions across multiple databases. Guarantees depend on
   the OS, filesystem, and drive honoring flushes. This is not a substitute
   for backups or power-loss testing on your deployment hardware.
 
@@ -426,10 +443,12 @@ error for compatibility.
 
 For raw binary values without hex expansion, use the opt-in INJ3 format:
 
-    use injekt2::database::{TypedDatabase, Value, Options};
-    let db = TypedDatabase::create_new("typed.inj3", Options::default(), &vec![])?;
-    db.put("image", Value::Binary(vec![0, 255, 128]))?;
-    db.put("name", Value::Text("example".into()))?;
+```rust
+use injekt2::database::{TypedDatabase, Value, Options};
+let db = TypedDatabase::create_new("typed.inj3", Options::default(), &vec![])?;
+db.put("image", Value::Binary(vec![0, 255, 128]))?;
+db.put("name", Value::Text("example".into()))?;
+```
 
 The original INJ2 format and string APIs remain supported. INJ3 stores a
 type marker, UTF-8 key and raw value bytes. It uses checksummed, atomic

@@ -2,19 +2,37 @@
 //! INJ3 is deliberately rejected by legacy readers rather than silently losing bytes.
 use super::*;
 use std::io::Read;
+/// A stored value with its kind preserved across reads. Used by [`TypedDatabase`],
+/// [`JournalDatabase`] and [`PagedDatabase`].
+///
+/// The same bytes can mean different things. The type you choose on write determines which
+/// pattern matches on read.
+///
+/// ```rust
+/// use injekt2::database::Value;
+/// let text = Value::Text("A".into());
+/// let bytes = Value::Binary(vec![65]);
+/// assert_ne!(text, bytes);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
+    /// Owned UTF-8 text. Use `Value::Text("hello".into())` for a string literal.
     Text(String),
+    /// Raw bytes. The vector may be empty or contain bytes that are invalid UTF-8.
     Binary(Vec<u8>),
 }
 impl Value {
     pub(super) fn parts(&self) -> (u8, &[u8]) {
+        // The format stores a one-byte tag. Borrowing the payload here lets the writer
+        // measure or serialize it without copying it first.
         match self {
             Self::Text(v) => (0, v.as_bytes()),
             Self::Binary(v) => (1, v),
         }
     }
 }
+/// A vector of owned `(key, value)` pairs. INJ3 preserves their order and duplicates. INJ4
+/// and IJ31 require unique keys when importing.
 pub type TypedRows = Vec<(String, Value)>;
 impl Payload for Value {
     const ROW_OVERHEAD: u64 = 9;
@@ -22,6 +40,13 @@ impl Payload for Value {
         self.parts().1.len()
     }
 }
+/// A complete INJ3 snapshot of text keys and typed values, in row order.
+///
+/// Choose this for small datasets that need raw bytes or duplicate keys. Every change
+/// publishes a complete replacement snapshot. Group related changes with
+/// [`Self::transaction`] to pay that cost once.
+///
+/// Use [`Self::create_new`] for the first write and [`Self::open_existing`] on later runs.
 #[derive(Clone, Debug)]
 pub struct TypedDatabase {
     cache: cache::Cache<std::collections::HashMap<String, Value>>,
@@ -79,6 +104,8 @@ fn load(path: &Path, l: &Limits) -> Result<TypedRows> {
         if len - pos < 9 {
             return Err(bad(pos, "truncated typed record"));
         }
+        // Every record starts with four bytes of key length, one type byte, and four bytes
+        // of value length. Validate them before allocating either buffer.
         let mut prefix = [0; 9];
         r.read_exact(&mut prefix)
             .map_err(|e| ioerr("read typed record", path, e))?;
@@ -104,6 +131,8 @@ fn load(path: &Path, l: &Limits) -> Result<TypedRows> {
             .map_err(|e| ioerr("read typed fields", path, e))?;
         crc = storage::crc_update(storage::crc_update(crc, &kb), &vb);
         let key = String::from_utf8(kb).map_err(|_| bad(pos, "invalid typed key UTF-8"))?;
+        // The stored tag decides how to decode the payload. Binary data that happens to be
+        // valid UTF-8 must still come back as bytes.
         let value = if prefix[4] == 0 {
             Value::Text(
                 String::from_utf8(vb).map_err(|_| bad(pos + k, "invalid typed text UTF-8"))?,
@@ -133,6 +162,8 @@ fn publish_typed(path: &Path, rows: &TypedRows, l: &Limits, new_only: bool) -> R
     let result = (|| {
         let mut w = BufWriter::new(file);
         let io = |e| ioerr("write typed snapshot", &temp, e);
+        // Reserve the header and stream the rows once. We can fill in the final checksum by
+        // seeking back after the last row.
         w.write_all(&[0; HEADER]).map_err(io)?;
         let mut crc = u32::MAX;
         for (k, v) in rows {
@@ -187,6 +218,36 @@ fn publish_typed(path: &Path, rows: &TypedRows, l: &Limits, new_only: bool) -> R
     result
 }
 impl TypedDatabase {
+    /// Write the supplied rows to a new INJ3 file, preserving duplicate keys. Pass
+    /// `&vec![]` to start empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AlreadyExists`] if the destination exists or [`Error::ReadOnly`]
+    /// for read-only options. Limits, locking and file publication can also fail.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use injekt2::database::{Options, Result, TypedDatabase, Value};
+    /// # fn main() -> Result<()> {
+    /// # let dir = std::env::temp_dir().join(format!("injekt2-profile.inj3-{}", std::process::id()));
+    /// # std::fs::create_dir(&dir).unwrap();
+    /// let path = "profile.inj3";
+    /// # let path = dir.join(path);
+    /// let rows = vec![
+    ///     ("name".into(), Value::Text("Ana".into())),
+    ///     ("icon".into(), Value::Binary(vec![0, 255])),
+    /// ];
+    /// let db = TypedDatabase::create_new(&path, Options::default(), &rows)?;
+    /// assert_eq!(db.get_text("name")?.as_deref(), Some("Ana"));
+    /// assert_eq!(db.get_bytes("icon")?, Some(vec![0, 255]));
+    /// assert_eq!(db.get_text("nickname")?, None);
+    /// # std::fs::remove_file(&path).unwrap();
+    /// # std::fs::remove_file(dir.join("profile.inj3.injekt-lock")).unwrap();
+    /// # std::fs::remove_dir(dir).unwrap();
+    /// # Ok(()) }
+    /// ```
     pub fn create_new(path: impl AsRef<Path>, options: Options, rows: &TypedRows) -> Result<Self> {
         options.validate()?;
         if options.read_only {
@@ -201,6 +262,13 @@ impl TypedDatabase {
         publish_typed(&db.path, rows, &db.options.limits, true)?;
         Ok(db)
     }
+    /// Open and validate an existing INJ3 snapshot. The file must already exist even when
+    /// [`Options::create_if_missing`] is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Opening fails for missing or unreadable files, incompatible formats, checksum
+    /// failures, lock timeouts and invalid or exceeded limits.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         options.validate()?;
         let db = Self {
@@ -211,6 +279,7 @@ impl TypedDatabase {
         db.entries()?;
         Ok(db)
     }
+    /// Borrow the resolved path to the snapshot file.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -220,6 +289,8 @@ impl TypedDatabase {
         }
         lock(&self.path, write, self.options.lock_timeout)
     }
+    /// Read a fresh, validated copy of all rows, including duplicates, in file order. The
+    /// complete snapshot must fit in memory.
     pub fn entries(&self) -> Result<TypedRows> {
         let _g = self.guard(false)?;
         load(&self.path, &self.options.limits)
@@ -236,14 +307,26 @@ impl TypedDatabase {
         self.cache.read(&self.path, b"INJ3", || {
             let mut first = std::collections::HashMap::new();
             for (k, v) in load(&self.path, &self.options.limits)? {
+                // or_insert preserves the first occurrence of each key. Loading all entries
+                // still returns every duplicate in the original order.
                 first.entry(k).or_insert(v);
             }
             Ok(first)
         })
     }
+    /// Clone the first matching value, or return `Ok(None)` if the key is absent. Use
+    /// [`Self::get_all`] to read duplicates or [`Self::get_text`] to require text.
     pub fn get(&self, key: &str) -> Result<Option<Value>> {
         Ok(self.indexed()?.get(key).cloned())
     }
+    /// Edit a private copy of the ordered rows under one exclusive lock. Return `Ok(value)`
+    /// to publish the snapshot and get `value` back. Avoid calling the same database from
+    /// the callback because it is already locked.
+    ///
+    /// # Errors
+    ///
+    /// A callback error or an invalid final snapshot prevents publication. Lock, read-only
+    /// and filesystem errors are also returned to the caller.
     pub fn transaction<T>(&self, edit: impl FnOnce(&mut TypedRows) -> Result<T>) -> Result<T> {
         self.edit_snapshot(|rows| edit(rows).map(Snapshot::Publish))
     }
@@ -254,6 +337,8 @@ impl TypedDatabase {
         let _g = self.guard(true)?;
         let mut rows = load(&self.path, &self.options.limits)?;
         match edit(&mut rows)? {
+            // Conditional edits can report a result without rewriting the file. Only
+            // Publish hands the private copy to the snapshot writer.
             Snapshot::Keep(value) => Ok(value),
             Snapshot::Publish(value) => {
                 publish_typed(&self.path, &rows, &self.options.limits, false)?;
@@ -265,6 +350,8 @@ impl TypedDatabase {
     pub fn options(&self) -> &Options {
         &self.options
     }
+    /// Replace the first matching value or append a new row. Other duplicates keep their
+    /// positions. Use [`Self::insert`] to leave existing values alone.
     pub fn put(&self, key: impl Into<String>, value: Value) -> Result<()> {
         let key = key.into();
         self.transaction(|rows| {
@@ -276,12 +363,16 @@ impl TypedDatabase {
             Ok(())
         })
     }
+    /// Remove every row matching `key` and publish the resulting snapshot. An absent key is
+    /// allowed.
     pub fn remove(&self, key: &str) -> Result<()> {
         self.transaction(|rows| {
             rows.retain(|p| p.0 != key);
             Ok(())
         })
     }
+    /// Copy the validated rows into a new INJ3 file. A read-only source is allowed. An
+    /// existing destination returns [`Error::AlreadyExists`].
     pub fn backup(&self, destination: impl AsRef<Path>) -> Result<()> {
         let rows = self.entries()?;
         let mut o = self.options.clone();

@@ -9,6 +9,8 @@ use std::{
 const FRAME: u32 = u32::MAX - 1;
 const JOURNAL: u32 = u32::MAX;
 const HEADER: usize = storage::SNAPSHOT_HEADER;
+/// A live INJ2 row in the read index. Keep the key for searches and the value’s offset and
+/// length for a later read.
 #[derive(Debug)]
 struct Row {
     key: String,
@@ -43,6 +45,9 @@ impl Reader {
         self.raw(&mut b)?;
         Ok(Some(u32::from_le_bytes(b)))
     }
+    /// Read a length-prefixed UTF-8 field. `known` supplies the length when the caller
+    /// already read it while detecting the record type. `None` in the result means the
+    /// available bytes ended before the field did.
     fn field(
         &mut self,
         end: u64,
@@ -60,6 +65,8 @@ impl Reader {
         if end.saturating_sub(self.pos) < n as u64 {
             return Ok(None);
         }
+        // Check both the file boundary and the configured budget before trusting a length
+        // from disk as an allocation size.
         limit(resource, n as u64, maximum)?;
         let offset = self.pos;
         let mut b = vec![0; n as usize];
@@ -81,6 +88,8 @@ impl Reader {
         })
     }
 }
+/// The vector preserves insertion order. The map points from a key to all its positions,
+/// which makes first-match reads and delete-all operations agree on duplicates.
 struct Index {
     rows: Vec<Option<Row>>,
     keys: BTreeMap<String, Vec<usize>>,
@@ -103,6 +112,8 @@ impl Index {
         limit("index key bytes", self.key_bytes, l.max_index_key_bytes)
     }
     fn apply(&mut self, op: u8, k: String, offset: u64, len: u64, l: &Limits) -> Result<()> {
+        // Count physical records before applying them. Replacing a value costs another
+        // record even when the number of visible rows stays the same.
         self.count(&k, l)?;
         match op {
             1 => {
@@ -120,6 +131,8 @@ impl Index {
             2 => {
                 if let Some(indices) = self.keys.remove(&k) {
                     for i in indices {
+                        // Clearing a slot leaves every other stored position valid.
+                        // Iterators skip the empty slots when reconstructing the live rows.
                         self.rows[i] = None;
                     }
                 }
@@ -189,6 +202,8 @@ impl Scan {
             .take_while(|(k, _)| matches(k))
             .flat_map(|(_, ids)| ids.iter().copied())
             .collect();
+        // The map found keys in lexical order. Sorting their row numbers returns matches in
+        // the order they were originally inserted.
         positions.sort_unstable();
         positions
             .into_iter()
@@ -199,6 +214,8 @@ impl Scan {
             .collect()
     }
 
+    /// Scan the snapshot and replay later records into a fresh index. Errors leave the
+    /// caller without an index, so an invalid file cannot become a cached result.
     pub(super) fn open(path: &Path, l: &Limits) -> Result<Self> {
         let file = File::open(path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -222,6 +239,8 @@ impl Scan {
         let n = len.min(8) as usize;
         r.raw(&mut prefix[..n])?;
         r.seek(0)?;
+        // Either half of the native signature warrants checking the header. A damaged
+        // marker must not silently turn a native file into legacy records.
         let native = (n >= 4 && prefix[..4] == storage::SNAPSHOT.to_le_bytes())
             || (n == 8 && &prefix[4..] == b"INJ2");
         let mut index = Index::new();
@@ -270,6 +289,8 @@ impl Scan {
         }
         while r.pos < len {
             let start = r.pos;
+            // A partial marker may be the start of an interrupted append. Only accept that
+            // explanation if all available bytes match the expected marker.
             if native && len - start < 4 {
                 let mut b = [0; 4];
                 let n = (len - start) as usize;
@@ -308,6 +329,8 @@ impl Scan {
                     return Err(corrupt(start, "journal payload checksum"));
                 }
                 let (op, k, v) = parse_body(&bytes, l, start)?;
+                // The returned value borrows bytes inside the frame. Convert its position
+                // relative to that buffer into an absolute file offset for later reads.
                 let (off, vlen) = match v {
                     Some(v) => (
                         payload_offset + (v.as_ptr() as usize - bytes.as_ptr() as usize) as u64,
@@ -357,10 +380,14 @@ impl Scan {
                 };
                 index.apply(3, k, off, v.len() as u64, l)?;
             }
+            // Advance only after a whole record validates. Every early break leaves valid
+            // at the last point where a future append can safely resume.
             valid = r.pos;
         }
         let mut count = 0;
         let mut live = 0;
+        // Count only the surviving rows. Earlier values of overwritten keys still
+        // contribute to file size and record count, but no longer to live data.
         for row in index.rows.iter().flatten() {
             count = add(count, 1)?;
             live = add(live, add(row.key.len() as u64, row.len)?)?;

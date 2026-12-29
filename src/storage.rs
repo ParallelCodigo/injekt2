@@ -4,6 +4,8 @@ use crate::shard::TErrors;
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Seek, SeekFrom, Write};
 
+// These three prefixes are reserved. Ordinary records begin with a key length, so a length
+// must never equal one of these markers.
 const JOURNAL: u32 = u32::MAX;
 const FRAME: u32 = u32::MAX - 1;
 pub(crate) const SNAPSHOT: u32 = u32::MAX - 2;
@@ -19,6 +21,8 @@ pub(crate) enum Change<'a> {
 }
 
 impl Change<'_> {
+    /// Encode one INJ2 append record. The operation byte says how to apply the following
+    /// key and optional value during replay.
     pub(crate) fn encode(&self) -> Result<Vec<u8>, TErrors> {
         let mut payload = Vec::new();
         match self {
@@ -38,6 +42,9 @@ impl Change<'_> {
             }
         }
         let len = u32::try_from(payload.len()).map_err(|_| TErrors::WriteBytesError)?;
+        // The frame adds four 4-byte words around the payload. The marker identifies the
+        // format, the length and its complement guard the boundary, and the checksum covers
+        // the edit.
         let mut bytes = Vec::with_capacity(payload.len() + 16);
         bytes.extend_from_slice(&FRAME.to_le_bytes());
         bytes.extend_from_slice(&len.to_le_bytes());
@@ -62,6 +69,8 @@ fn put_field(out: &mut Vec<u8>, field: &str) -> Result<(), TErrors> {
     Ok(())
 }
 
+/// Borrow the next `count` bytes and advance the caller’s slice. Returning `None` lets the
+/// caller distinguish a short input from a complete but invalid field.
 fn take<'a>(input: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
     let (head, rest) = input.split_at_checked(count)?;
     *input = rest;
@@ -104,6 +113,8 @@ fn next_change<'a>(input: &mut &'a [u8]) -> Result<Option<Change<'a>>, TErrors> 
         }
         let mut body = payload;
         let change = parse_payload(&mut body, true)?.ok_or(TErrors::CorruptData)?;
+        // A frame contains exactly one edit. Leftover bytes mean its declared size and its
+        // contents disagree.
         if !body.is_empty() {
             return Err(TErrors::CorruptData);
         }
@@ -193,6 +204,8 @@ pub(crate) fn write_snapshot(
     pairs: &[(String, String)],
     legacy: bool,
 ) -> Result<(), TErrors> {
+    // Leave space for the native header. Streaming the rows gives us the final length and
+    // checksum without holding a second copy of the entire snapshot.
     if !legacy {
         writer
             .write_all(&[0; SNAPSHOT_HEADER])
@@ -215,6 +228,8 @@ pub(crate) fn write_snapshot(
     }
     if !legacy {
         use std::hash::{BuildHasher, RandomState};
+        // A new identifier distinguishes this snapshot from an older one, even if both
+        // occupy the same number of bytes.
         let random = RandomState::new();
         let mut header = Vec::with_capacity(SNAPSHOT_HEADER);
         header.extend_from_slice(&SNAPSHOT.to_le_bytes());
@@ -233,6 +248,8 @@ pub(crate) fn write_snapshot(
     Ok(())
 }
 
+/// Separate a validated native snapshot from the journal bytes that follow it. A file with
+/// neither native marker is passed to the legacy reader.
 fn snapshot_payload(bytes: &[u8]) -> Result<Option<(&[u8], &[u8])>, TErrors> {
     let marker = bytes.get(..4) == Some(&SNAPSHOT.to_le_bytes());
     let magic = bytes.get(4..8) == Some(&SNAPSHOT_MAGIC);
@@ -268,6 +285,8 @@ fn snapshot_payload(bytes: &[u8]) -> Result<Option<(&[u8], &[u8])>, TErrors> {
 
 type Pairs = Vec<(String, String)>;
 
+/// Reconstruct ordered rows from the file. The other two results are the number of valid
+/// bytes and the end of the base snapshot. A legacy file has no native base.
 pub(crate) fn replay(bytes: &[u8]) -> Result<(Pairs, u64, u64), TErrors> {
     let native = snapshot_payload(bytes)?;
     let (mut input, tail) = native.unwrap_or((bytes, &[]));
@@ -285,6 +304,8 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<(Pairs, u64, u64), TErrors> {
             if !in_snapshot {
                 break;
             }
+            // The snapshot was checksummed as a unit. From here on each journal frame must
+            // prove its own integrity before it counts as committed.
             in_snapshot = false;
             valid = base_len;
             input = tail;
@@ -300,6 +321,8 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<(Pairs, u64, u64), TErrors> {
             }
         }
         let Some(change) = next_change(&mut input)? else {
+            // A snapshot has an exact length, so a short record inside it is damage. Only
+            // the final append can be incomplete after an interrupted write.
             if in_snapshot {
                 return Err(TErrors::CorruptData);
             }
@@ -329,6 +352,9 @@ pub(crate) fn replay(bytes: &[u8]) -> Result<(Pairs, u64, u64), TErrors> {
             }
             Change::Delete(key) => {
                 if let Some(index) = first.remove(key) {
+                    // Keep row positions stable while removing this key. The final
+                    // flatten() skips these holes and preserves the order of the remaining
+                    // rows.
                     entries[index] = None;
                 }
                 if let Some(indices) = duplicates.remove(key) {
@@ -508,6 +534,8 @@ fn write_parallel(
                 .into_iter()
                 .map(|(rows, size)| scope.spawn(move || encode_chunk(rows, size, legacy)))
                 .collect();
+            // Workers can finish in any order. Join in input order so the bytes on disk,
+            // duplicate-key behavior and combined checksum match the sequential writer.
             for task in tasks {
                 let (bytes, part_crc) = task.join().map_err(|_| TErrors::WriteBytesError)??;
                 writer

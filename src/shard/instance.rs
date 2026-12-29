@@ -59,6 +59,12 @@ impl Instance {
 
     /// Replace the first value or append an exact pair. Returns true on change.
     /// Commit or discard staged edits before using direct writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TErrors::SnapshotConflict`] if local edits are pending. Call
+    /// [`Self::write_all`] to save them or [`Self::discard_pending`] to abandon them.
+    /// Locking, validation and write failures are also reported.
     pub fn put(&mut self, key: &str, value: &str) -> Result<bool, TErrors> {
         self.write_keyed(Change::Upsert(key, value))
     }
@@ -74,6 +80,8 @@ impl Instance {
             return Err(TErrors::SnapshotConflict);
         }
         let _lock = self.file.lock(true)?;
+        // Check for duplicates only after refreshing under the writer lock. Another process
+        // may have inserted the key since the last read.
         self.refresh_locked()?;
         let (action, key, value) = match change {
             Change::Insert(k, v) => {
@@ -94,6 +102,8 @@ impl Instance {
                 (LoggerActions::Deleted, k, old)
             }
         };
+        // Copy the previous value for a deletion while it is still available. Add the log
+        // entry only after the disk operation succeeds.
         let entry = self.log.then(|| (key.to_owned(), value.to_owned()));
         let result = self.file.persist_change(change, false);
         self.finish_change(result)?;
@@ -133,11 +143,14 @@ impl Instance {
     }
 
     /// Refresh and stage removal of every match, returning the number removed.
+    /// If no rows matched, this call does not create new pending work. Earlier staged edits
+    /// still need a commit or discard.
     pub fn stage_remove(&mut self, key: &str) -> Result<usize, TErrors> {
         self.read_data()?;
         let before = self.file.len();
         self.file.remove_contents(key);
         let removed = before - self.file.len();
+        // A no-op removal must not clear the pending flag set by an earlier staged edit.
         self.snapshot_pending |= removed != 0;
         Ok(removed)
     }
